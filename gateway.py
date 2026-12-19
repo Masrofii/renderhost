@@ -37,19 +37,17 @@ METRICS_PORT = 20241
 GW_SHELL = "/usr/local/bin/gw-shell"
 SSHD_BIN = "/usr/sbin/sshd"
 CLOUDFLARED_BIN = "/usr/local/bin/cloudflared"
-TAILSCALE_BIN = "/usr/bin/tailscale"
-TAILSCALED_BIN = "/usr/bin/tailscaled"
+TAILSCALE_BIN = "/usr/local/bin/tailscale"
+TAILSCALED_BIN = "/usr/local/bin/tailscaled"
 
 
 def tailscale_configured() -> bool:
-    return bool(os.environ.get("TAILSCALE_AUTHKEY", "").strip())
+    # One key, either name: TS_AUTH_KEY (current) or TAILSCALE_AUTHKEY (legacy).
+    return C.tailscale_configured()
 
 
 def tailscale_funnel_port() -> int:
-    try:
-        return max(1, int(os.environ.get("TAILSCALE_FUNNEL_PORT", "22")))
-    except ValueError:
-        return 22
+    return C.tailscale_funnel_port()
 
 
 def mask_secret(text: str, secret: str) -> str:
@@ -330,7 +328,9 @@ class GatewayRuntime:
                 "http": {"alive": False, "ports": [], "restarts": 0, "last_restart": None},
                 "tailscale": {"alive": False, "pid": None, "restarts": 0, "last_restart": None,
                                "configured": self.tailscale_configured, "address": None,
-                               "funnel": False, "bootstrapping": False},
+                               "funnel": False, "serve": False, "error": None,
+                               "funnel_port": C.tailscale_funnel_port(),
+                               "tailnet_port": 2222, "bootstrapping": False},
             },
             "quota": {"interval_sec": C.quota_interval_sec(), "over_quota": [], "last_kill": None},
         }
@@ -446,29 +446,19 @@ class GatewayRuntime:
                     pass
                 exe_daemon = shutil_which("tailscaled") or TAILSCALED_BIN
                 if not os.path.isfile(exe_daemon):
-                    # One-time runtime install (kept out of the image so builds stay lean).
-                    self.log("tailscaled not in image; attempting one-time apt install")
-                    try:
-                        subprocess.run(["apt-get", "update"], capture_output=True, text=True,
-                                      timeout=300)
-                        inst = subprocess.run(
-                            ["apt-get", "install", "-y", "--no-install-recommends", "tailscale"],
-                            capture_output=True, text=True, timeout=900)
-                        if inst.returncode != 0:
-                            self.log(f"apt install tailscale rc={inst.returncode}: "
-                                     f"{(inst.stderr or inst.stdout).strip()[-300:]}")
-                    except (OSError, subprocess.TimeoutExpired) as exc:
-                        self.log(f"tailscale runtime install error: {exc}")
-                    exe_daemon = shutil_which("tailscaled") or TAILSCALED_BIN
-                if not os.path.isfile(exe_daemon):
-                    self.log("tailscaled unavailable (install failed); relay stays down")
+                    self.log("tailscaled not in image (Dockerfile bakes it from "
+                             "tailscale/tailscale); relay stays down")
                     self.health["components"]["tailscale"]["alive"] = False
                     return False
                 sock = os.path.join(ts_dir, "tailscaled.sock")
-                cmd = [exe_daemon, f"--state={ts_dir}", f"--socket={sock}", "--tun=userspace"]
+                # State file on the persistent disk (/data/state/tailscale):
+                # node identity survives restarts/deploys. Userspace TUN:
+                # no /dev/net/tun or CAP_NET_ADMIN needed on Render.
+                cmd = [exe_daemon, f"--state={os.path.join(ts_dir, 'tailscaled.state')}",
+                       f"--socket={sock}", "--tun=userspace"]
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=handle,
                                         stderr=subprocess.STDOUT, start_new_session=True)
-                first_run = not os.path.exists(os.path.join(ts_dir, "state"))
+                first_run = True  # bootstrap is idempotent; run it every start
             else:
                 return False
             self.procs[name] = proc
@@ -487,59 +477,111 @@ class GatewayRuntime:
             return False
 
     def _bootstrap_tailscale(self, sock: str) -> None:
-        """First-run Tailscale auth + Funnel registration. State persists in /data,
-        so this runs once; daemon restarts reuse the existing node."""
+        """Join tailnet (once; state persists) + (re)apply serve/funnel.
+
+        Runs on every tailscaled start, all steps idempotent:
+          tailscale up --hostname=ssh-commandor --authkey=<TS_AUTH_KEY|TAILSCALE_AUTHKEY>
+          tailscale serve  --bg --yes --tcp=2222 tcp://127.0.0.1:22   (tailnet)
+          tailscale funnel --bg --yes --tcp=443  tcp://127.0.0.1:22   (public)
+        Funnel needs MagicDNS + HTTPS certs + the `funnel` node attribute
+        enabled in the Tailscale admin console; if missing, the funnel
+        command fails and health reports funnel=False with the error.
+        Runs in a thread: _spawn_component_locked holds the runtime lock
+        and these CLI calls can take ~a minute."""
         comp = self.health["components"]["tailscale"]
-        key = os.environ.get("TAILSCALE_AUTHKEY", "").strip()
-        exe_cli = shutil_which("tailscale") or TAILSCALE_BIN
-        if not os.path.isfile(exe_cli):
-            self.log("tailscale CLI not installed in image; cannot bootstrap relay")
-            return
-        ts_dir = os.path.join(C.state_dir(), "tailscale")
-        state_file = os.path.join(ts_dir, "state")
-        if os.path.exists(state_file):
+        if comp.get("bootstrapping"):
             return
         comp["bootstrapping"] = True
+        threading.Thread(target=self._bootstrap_tailscale_run, args=(sock,),
+                         daemon=True, name="tailscale-bootstrap").start()
+
+    def _bootstrap_tailscale_run(self, sock: str) -> None:
+        comp = self.health["components"]["tailscale"]
+        key = C.tailscale_auth_key()
+        exe_cli = shutil_which("tailscale") or TAILSCALE_BIN
+        ts_dir = os.path.join(C.state_dir(), "tailscale")
         try:
-            time.sleep(1.0)  # let the unix socket appear
+            if not os.path.isfile(exe_cli):
+                self.log("tailscale CLI not in image; cannot bootstrap relay")
+                comp["error"] = "tailscale CLI missing from image"
+                return
             cli = [exe_cli, f"--socket={sock}"]
-            up_args = ["up", "--hostname=ssh-gateway", "--accept-dns"]
-            if key:
-                up_args.append("--authkey=" + key)
-            res = subprocess.run(cli + up_args, capture_output=True, text=True, timeout=90)
-            out = mask_secret((res.stdout or "") + (res.stderr or ""), key)
-            if res.returncode == 0:
-                self.log(f"tailscale up ok: {out.strip()[:200]}")
-            else:
+
+            def _status() -> dict:
+                res = subprocess.run(cli + ["status", "--json"],
+                                     capture_output=True, text=True, timeout=15)
+                if res.returncode == 0:
+                    try:
+                        return json.loads(res.stdout)
+                    except ValueError:
+                        return {}
+                return {}
+
+            def _dns(st: dict) -> str:
+                return str(((st.get("Self") or {}).get("DNSName") or "")).rstrip(".")
+
+            status = {}
+            for _ in range(30):
+                status = _status()
+                if status:
+                    break
+                time.sleep(1.0)
+            dns = _dns(status)
+            if status.get("BackendState") != "Running" or not dns:
+                res = subprocess.run(cli + C.tailscale_up_args(key),
+                                     capture_output=True, text=True, timeout=120)
+                out = mask_secret((res.stdout or "") + (res.stderr or ""), key)
                 self.log(f"tailscale up rc={res.returncode}: {out.strip()[:300]}")
-            funnel_args = ["funnel", str(tailscale_funnel_port())]
-            extra = os.environ.get("TAILSCALE_FUNNEL_ARGS", "").strip()
-            if extra:
-                funnel_args += extra.split()
-            res2 = subprocess.run(cli + funnel_args, capture_output=True, text=True, timeout=60)
-            out2 = mask_secret((res2.stdout or "") + (res2.stderr or ""), key)
-            if res2.returncode == 0:
-                self.log(f"tailscale funnel ok: {out2.strip()[:200]}")
-                comp["funnel"] = True
-            else:
-                self.log(f"tailscale funnel rc={res2.returncode}: {out2.strip()[:300]}")
-            res3 = subprocess.run(cli + ["status", "--json"], capture_output=True, text=True, timeout=30)
-            if res3.returncode == 0:
+                if res.returncode != 0:
+                    comp["error"] = ("tailscale up failed (auth key consumed/"
+                                     "expired or node needs approval?)")
+                    comp["funnel"] = False
+                    comp["serve"] = False
+                    return
+                for _ in range(30):
+                    status = _status()
+                    dns = _dns(status)
+                    if dns and status.get("BackendState") == "Running":
+                        break
+                    time.sleep(1.0)
+            if dns:
+                comp["address"] = dns
                 try:
-                    doc = json.loads(res3.stdout)
-                    dns = ((doc.get("Self") or {}).get("DNSNames") or [""])[0]
-                    if dns:
-                        comp["address"] = dns
-                        self.log(f"tailscale node address: {dns} (Termius direct: ssh -p 443 user@{dns})")
-                except (ValueError, AttributeError, IndexError):
+                    os.makedirs(ts_dir, exist_ok=True)
+                    with open(os.path.join(ts_dir, "fqdn.txt"), "w",
+                              encoding="utf-8") as f:
+                        f.write(dns + "\n")
+                except OSError:
                     pass
+                self.log(f"tailscale node: {dns} (Termius host {dns} port "
+                         f"{C.tailscale_funnel_port()}, tailnet ssh -p 2222)")
+            # Tailnet :2222 (serve) then public Funnel :443 — idempotent.
+            for label, args in (("serve", C.tailscale_serve_args()),
+                                ("funnel", C.tailscale_funnel_args())):
+                res = subprocess.run(cli + args, capture_output=True,
+                                     text=True, timeout=90)
+                out = mask_secret((res.stdout or "") + (res.stderr or ""), key)
+                self.log(f"tailscale {label} rc={res.returncode}: {out.strip()[:300]}")
+                comp[label] = res.returncode == 0
+                if res.returncode != 0:
+                    comp["error"] = (f"tailscale {label} failed: "
+                                     + out.strip()[-240:])
+                elif label == "funnel":
+                    comp["error"] = None
+            if comp.get("funnel"):
+                self.log("tailscale funnel configured: public TCP "
+                         f"{C.tailscale_funnel_port()} -> 127.0.0.1:22 "
+                         "(ingress is TLS/SNI-routed; plain SSH not verified)")
         except subprocess.TimeoutExpired:
+            comp["error"] = "tailscale bootstrap timed out"
             self.log("tailscale bootstrap timed out")
         except OSError as exc:
+            comp["error"] = f"tailscale bootstrap error: {exc}"
             self.log(f"tailscale bootstrap error: {exc}")
         finally:
             comp["bootstrapping"] = False
-            self.write_health_locked()
+            with self.lock:
+                self.write_health_locked()
 
     def _record_repair_locked(self, name: str, reason: str) -> None:
         now_iso = C.iso_time()
@@ -1067,10 +1109,15 @@ class GatewayRuntime:
                 "alive": bool(ts_comp.get("alive")),
                 "bootstrapping": bool(ts_comp.get("bootstrapping")),
                 "funnel": bool(ts_comp.get("funnel")),
-                "address": ts_comp.get("address"),
+                "serve": bool(ts_comp.get("serve")),
+                "error": ts_comp.get("error"),
+                "address": ts_comp.get("address") or C.tailscale_address().get("address"),
                 "funnel_port": tailscale_funnel_port(),
+                "tailnet_port": 2222,
             },
             "tsnet": C.tsnet_address(),
+            "public_ssh": C.public_ssh_address(),
+            "connect": C.connect_info("user"),
         }
         user_stats = []
         for name, entry in users.items():
@@ -1604,10 +1651,10 @@ def main() -> int:
         runtime.log("TUNNEL_TOKEN not set; cloudflared will not start")
     if runtime.tailscale_configured:
         runtime.health["components"]["tailscale"]["configured"] = True
-        runtime.log("TAILSCALE_AUTHKEY set; starting tailscale relay (direct Termius access via Tailscale Funnel)")
+        runtime.log("Tailscale auth key set (TS_AUTH_KEY/TAILSCALE_AUTHKEY); starting tailscaled (Funnel :443 + tailnet :2222)")
         runtime.ensure_component("tailscale", initial=True)
     else:
-        runtime.log("TAILSCALE_AUTHKEY not set; tailscale relay off (Termius direct access needs the local cloudflared listener)")
+        runtime.log("no Tailscale auth key (TS_AUTH_KEY/TAILSCALE_AUTHKEY); tailscaled off, cloudflared fallback only")
     try:
         runtime.quota_scan_once()
     except Exception as exc:

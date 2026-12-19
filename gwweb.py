@@ -202,8 +202,17 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
     fp = status.get("host_key_fingerprint") or "(starting)"
     out.append(f"  Host key       : {fp}  (verify with: ssh-keygen -lf known_hosts / -F {ssh_host})")
     out.append("")
-    out.append(paint("0;36", "  Connect from your device:"))
-    out.append(f"    ssh -o ProxyCommand=\"cloudflared access ssh --hostname %h\" {cur or 'user'}@{ssh_host}")
+    conn = ((status.get("relay") or {}).get("connect")
+            or C.connect_info(cur or "user"))
+    term = conn.get("termius") or {}
+    out.append(paint("0;36", "  Connect easy (Termius, no Tailscale/cloudflared app):"))
+    out.append(f"    Termius: Host {term.get('host')}  Port {term.get('port')}  "
+               f"Username {cur or 'user'}  Auth: SSH key")
+    out.append(f"    ssh -p {term.get('port')} {cur or 'user'}@{term.get('host')}")
+    out.append(f"    On your tailnet: {conn.get('tailscale')}")
+    out.append(f"    Fallback: {conn.get('cloudflared')}")
+    out.append("  Tools preinstalled: neofetch git curl wget nano vim htop zip unzip python3 pip node npm")
+    out.append("  No apt/sudo (non-root): pip install --user <pkg> · npm install -g --prefix ~/.local <pkg>")
     out.append("  Inside: `gw-status` shows this screen · `df -h /data` · `du -sh ~` · `exit` logs out")
     out.append("")
     return "\n".join(out) + "\n"
@@ -242,9 +251,10 @@ def render_html(status: dict) -> str:
     v4_all = "  ·  ".join(edge_v4) if edge_v4 else "DNS A lookup pending"
     cont_v6_txt = ", ".join(cont_v6) if cont_v6 else "none (IPv4-only container)"
     fp = status.get("host_key_fingerprint") or "(starting)"
-    tsnet = ((status.get("relay") or {}).get("tsnet") or {})
-    ts_host = tsnet.get("address") or "ssh-commandor.<your-tailnet>.ts.net"
-    ts_port = tsnet.get("port") or 2222
+    conn = ((status.get("relay") or {}).get("connect")
+            or C.connect_info("<username>"))
+    term = conn.get("termius") or {}
+    ts_host = conn.get("node") or "ssh-commandor.<your-tailnet>.ts.net"
 
     user_cards = []
     for u in users:
@@ -269,9 +279,6 @@ def render_html(status: dict) -> str:
     last_check = health.get("last_check_iso") or "pending"
     next_check = health.get("next_check_iso") or "pending"
 
-    cmd = 'ssh -o ProxyCommand="cloudflared access ssh --hostname %h" admin@' + ssh_host
-    if len(users) == 1:
-        cmd = 'ssh -o ProxyCommand="cloudflared access ssh --hostname %h" ' + users[0].get("name", "admin") + "@" + ssh_host
 
     components = (
         _component_tag("sshd", bool(sshd_c.get("alive")), f"pid {sshd_c.get('pid') or '—'}")
@@ -313,20 +320,29 @@ def render_html(status: dict) -> str:
     <div class="card">
       <h2>SSH connection <span class="ar">· طريقة الاتصال</span></h2>
       <div style="font-size:13px;color:var(--muted);line-height:1.7">
-        <strong style="color:var(--txt)">Tailscale direct (recommended, no cloudflared on your PC):</strong>
-        install Tailscale on your PC/phone, sign in to the same tailnet as the
-        gateway, then connect straight to the gateway node:
+        <strong style="color:var(--txt)">1. Termius easy connect (recommended):</strong>
+        no Tailscale app, no cloudflared on your PC/phone. Add a host in Termius:
       </div>
-      <pre class="cmd">ssh -p {_esc(ts_port)} &lt;username&gt;@{_esc(ts_host)}</pre>
-      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
-        <strong style="color:var(--txt)">Cloudflare fallback:</strong>
-        client needs <span class="mono" style="color:#a5f3fc">cloudflared</span> (Cloudflare Tunnel). Run:
-      </div>
-      <pre class="cmd" id="sshcmd">{_esc(cmd)}</pre>
+      <pre class="cmd">Host: {_esc(term.get('host'))}
+Port: {_esc(term.get('port'))}
+Username: &lt;username&gt;
+Auth: SSH key</pre>
+      <pre class="cmd" id="sshcmd">{_esc(conn.get('ssh'))}</pre>
       <button class="copy" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('sshcmd').innerText);this.innerText='Copied ✓';setTimeout(()=>this.innerText='Copy command',1400)">Copy command</button>
+      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
+        <strong style="color:var(--txt)">2. On your tailnet:</strong>
+      </div>
+      <pre class="cmd">{_esc(conn.get('tailscale'))}</pre>
+      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
+        <strong style="color:var(--txt)">3. Cloudflare fallback:</strong>
+        client needs <span class="mono" style="color:#a5f3fc">cloudflared</span>. Run:
+      </div>
+      <pre class="cmd">{_esc(conn.get('cloudflared'))}</pre>
       <div class="sub" style="margin-top:12px;line-height:1.7">
         Authentication: SSH public key only (password &amp; root disabled).<br>
-        Every account is isolated in its own home with forwarding disabled.
+        Every account is isolated in its own home with forwarding disabled.<br>
+        Tools preinstalled: neofetch, git, curl, wget, nano, vim, htop, zip, python3+pip, node+npm.
+        No apt/sudo inside — use <span class="mono">pip install --user</span> / <span class="mono">npm --prefix ~/.local</span>.
       </div>
       <span class="lbl">Host key fingerprint</span>
       <div class="addr" style="font-size:12px">{_esc(fp)}</div>
@@ -498,22 +514,22 @@ function renderStatus(s){
     "<div class='k'>Quota monitor</div><div>every "+esc((h.quota||{}).interval_sec||2)+"s · over quota: "+esc(((h.quota||{}).over_quota||[]).join(", ")||"none")+"</div>"+
     "</div>";
   var net=s.network||{};
-  var tsr=(s.relay||{}).tailscale||{};
+  var relay=s.relay||{}, tsr=relay.tailscale||{}, connInfo=relay.connect||{};
+  var term=connInfo.termius||{};
   var conn="";
+  conn+="<span class='lbl'>1. Termius easy connect (no Tailscale/cloudflared app)</span>"+
+    (tsr.funnel?"<span class='tag ok'>funnel configured</span> ":"<span class='tag'>funnel not confirmed</span> ")+
+    (tsr.error?"<span class='tag bad'>"+esc(tsr.error)+"</span>":"")+
+    "<pre class='cmd'>Host: "+esc(term.host||tsr.address||"(node pending)")+"\nPort: "+esc(term.port||tsr.funnel_port||443)+"\nUsername: &lt;username&gt;\nAuth: SSH key</pre>"+
+    "<pre class='cmd' id='cmd1'>"+esc(connInfo.ssh||("ssh -p 443 user@"+(tsr.address||"")))+"</pre>";
+  conn+="<span class='lbl'>2. On your tailnet</span><pre class='cmd'>"+esc(connInfo.tailscale||"")+"</pre>";
+  conn+="<span class='lbl'>3. Cloudflare fallback (needs cloudflared on client)</span>"+
+    "<pre class='cmd'>"+esc(connInfo.cloudflared||"")+"</pre>"+
+    "<div class='sub'>or local listener: cloudflared access tcp --hostname "+esc(gw.ssh_host||"")+" --url 127.0.0.1:2222 then Termius 127.0.0.1:2222</div>";
   conn+="<span class='lbl'>SSH address</span><div class='addr'>"+esc(gw.ssh_host||"")+" (port 22 via Cloudflare Tunnel)</div>";
   conn+="<span class='lbl'>Web</span><div class='addr'>https://"+esc(gw.web_host||"")+"</div>";
   conn+="<span class='lbl'>Edge IPv6 / IPv4</span><div class='addr'>"+esc((net.edge_ipv6||[]).join(", ")||"—")+" · "+esc((net.edge_ipv4||[]).join(", ")||"—")+"</div>";
   conn+="<span class='lbl'>Host key fingerprint</span><div class='addr' style='font-size:12px'>"+esc(s.host_key_fingerprint||"(starting)")+"</div>";
-  conn+="<span class='lbl'>Termius / any device — local listener</span><pre class='cmd' id='cmd1'>cloudflared access tcp --hostname "+esc(gw.ssh_host||"")+" --url 127.0.0.1:2222</pre><div class='sub'>then connect Termius to 127.0.0.1:2222 with the user's key</div>";
-  if(tsr.configured){
-    var addr=tsr.address||"(bootstrapping — see Logs: tailscale.log)";
-    var cmd2="ssh -p 443 user@"+addr;
-    conn+="<span class='lbl'>Tailscale direct (no local software)</span>"+
-      (tsr.funnel?"<span class='tag ok'>funnel active</span> ":"")+
-      "<div class='addr'>"+esc(addr)+" : 443</div>"+
-      "<pre class='cmd' id='cmd2'>"+esc(cmd2)+"</pre>"+
-      "<div class='sub'>In Termius: host <b>"+esc(addr)+"</b>, port <b>443</b>, user + key. If plain ssh is refused, set TAILSCALE_FUNNEL_ARGS=--tcp in the Render env.</div>";
-  }
   $("connBody").innerHTML=conn;
 }
 function refreshAdminUsers(){

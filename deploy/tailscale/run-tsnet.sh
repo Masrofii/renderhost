@@ -38,7 +38,9 @@ if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
 fi
 
 # --- required secret -------------------------------------------------------------
-: "${TS_AUTH_KEY:?ERROR: export TS_AUTH_KEY (Tailscale auth key) before starting the sidecar.}"
+# Either env name works (TS_AUTH_KEY wins), same as gateway.py.
+export TS_AUTH_KEY="${TS_AUTH_KEY:-${TAILSCALE_AUTHKEY:-}}"
+: "${TS_AUTH_KEY:?ERROR: export TS_AUTH_KEY or TAILSCALE_AUTHKEY before starting the sidecar.}"
 
 export TS_HOSTNAME="${TS_HOSTNAME:-ssh-commandor}"
 export TS_SERVICE_PORT="${TS_SERVICE_PORT:-2222}"

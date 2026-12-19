@@ -254,10 +254,10 @@ def main() -> int:
     admin_status = json.loads(json.dumps(status))
     admin_status["relay"] = {"tailscale": {"configured": True, "alive": True,
                                            "address": "gw.example.ts.net", "funnel": True,
-                                           "funnel_port": 22, "bootstrapping": False}}
+                                           "funnel_port": 443, "bootstrapping": False}}
     page2 = gwweb.render_admin(admin_status)
     for needle in ("SSH Gateway Manager", "GATEWAY_ADMIN_TOKEN", "gw.example.ts.net",
-                   "Tailscale direct", "127.0.0.1:2222", "cloudflared access tcp"):
+                   "Termius easy connect", "127.0.0.1:2222", "cloudflared access tcp"):
         check(f"admin page contains {needle!r}", needle in page2)
     evil = json.loads(json.dumps(status))
     evil["gateway"]["ssh_host"] = "x</script><script>bad</script>"
@@ -346,8 +346,9 @@ def main() -> int:
     C.remove_signup_request("retryme")
     # homepage + admin page expose the flow
     home = gwweb.render_html(status)
-    for needle in ("Get an account", 'action="/signup"', "Tailscale direct",
-                   "ssh -p 2222", "cloudflared"):
+    for needle in ("Get an account", 'action="/signup"', "Termius easy connect",
+                   "Port: 443", "ssh -p 443", "ssh -p 2222", "cloudflared",
+                   "neofetch", "pip install --user"):
         check(f"home contains {needle!r}", needle in home)
     # tsnet direct-connect address: fqdn.txt -> homepage command
     tsdir = os.path.join(TMP, "tsnet-gw")
@@ -360,8 +361,10 @@ def main() -> int:
           str(C.tsnet_address()))
     ts_status = json.loads(json.dumps(status))
     ts_status["relay"] = {"tsnet": C.tsnet_address()}
-    check("home shows real tsnet node",
-          "ssh -p 2222 &lt;username&gt;@ssh-commandor.tail1234.ts.net" in gwweb.render_html(ts_status))
+    check("home shows real node, Termius 443 before tailnet 2222",
+          "Host: ssh-commandor.tail1234.ts.net" in gwweb.render_html(ts_status)
+          and gwweb.render_html(ts_status).index("ssh -p 443")
+              < gwweb.render_html(ts_status).index("ssh -p 2222"))
     with open(os.path.join(tsdir, "fqdn.txt"), "w", encoding="utf-8") as f:
         f.write("evil host; rm -rf\n")
     check("tsnet_address rejects junk", C.tsnet_address() == {})
@@ -446,6 +449,8 @@ def main() -> int:
     check("panel: ssh-vps created via upsert with plan quota", code == 201
           and vps.get("status") == "active"
           and ssh_calls and ssh_calls[-1]["quota_mb"] == 1024
+          and vps["connect"]["termius"]["port"] == 443
+          and "ssh -p 443 alice@" in vps["connect"]["ssh"]
           and "ssh -p 2222 alice@" in vps["connect"]["tailscale"]
           and "cloudflared" in vps["connect"]["cloudflared"], f"{code} {obj}")
     check("panel: ssh-vps invalid key rejected",
@@ -486,6 +491,89 @@ def main() -> int:
           "Panel users" in gwweb.render_admin(status)
           and "/admin/panel/users" in gwweb.render_admin(status))
     panel.shutdown()
+
+    # ---- easy Termius connect: env unification, funnel, tools ----
+    _saved_ts = {k: os.environ.get(k) for k in
+                 ("TS_AUTH_KEY", "TAILSCALE_AUTHKEY", "TAILSCALE_FUNNEL_PORT",
+                  "TSNET_ENABLED", "TSNET_DIR")}
+    try:
+        os.environ.pop("TS_AUTH_KEY", None)
+        os.environ["TAILSCALE_AUTHKEY"] = "legacy-key"
+        check("tailscale: legacy env name accepted",
+              C.tailscale_auth_key() == "legacy-key" and C.tailscale_configured()
+              and G.tailscale_configured())
+        os.environ["TS_AUTH_KEY"] = "new-key"
+        check("tailscale: TS_AUTH_KEY wins over legacy",
+              C.tailscale_auth_key() == "new-key")
+        os.environ.pop("TS_AUTH_KEY"); os.environ.pop("TAILSCALE_AUTHKEY")
+        check("tailscale: unconfigured without either env",
+              not C.tailscale_configured() and not G.tailscale_configured())
+        check("tailscale: funnel command is raw TCP 443 -> sshd",
+              C.tailscale_funnel_args() == ["funnel", "--bg", "--yes",
+                                            "--tcp=443", "tcp://127.0.0.1:22"],
+              str(C.tailscale_funnel_args()))
+        check("tailscale: serve command is tailnet TCP 2222 -> sshd",
+              C.tailscale_serve_args() == ["serve", "--bg", "--yes",
+                                           "--tcp=2222", "tcp://127.0.0.1:22"])
+        check("tailscale: up args hostname + key",
+              C.tailscale_up_args("k")[:2] == ["up", "--hostname=ssh-commandor"]
+              and "--authkey=k" in C.tailscale_up_args("k"))
+        os.environ["TAILSCALE_FUNNEL_PORT"] = "22"
+        check("tailscale: funnel port restricted to 443/8443/10000",
+              C.tailscale_funnel_port() == 443)
+        os.environ["TAILSCALE_FUNNEL_PORT"] = "8443"
+        check("tailscale: funnel port 8443 allowed",
+              C.tailscale_funnel_port() == 8443)
+        os.environ.pop("TAILSCALE_FUNNEL_PORT")
+        os.environ.pop("TSNET_ENABLED", None)
+        check("tsnet sidecar opt-in only", not C.tsnet_enabled())
+        os.environ["TSNET_ENABLED"] = "1"
+        check("tsnet sidecar opt-in works", C.tsnet_enabled())
+        os.environ.pop("TSNET_ENABLED")
+        # connect order: Termius 443, tailnet 2222, cloudflared last
+        tsdir2 = os.path.join(TMP, "state", "tailscale")
+        os.makedirs(tsdir2, exist_ok=True)
+        with open(os.path.join(tsdir2, "fqdn.txt"), "w", encoding="utf-8") as f:
+            f.write("ssh-commandor.tail6c5fad.ts.net\n")
+        os.environ.pop("TSNET_DIR", None)
+        info = C.connect_info("admin")
+        check("connect: Termius host/port 443 first",
+              info["termius"] == {"host": "ssh-commandor.tail6c5fad.ts.net",
+                                  "port": 443, "username": "admin",
+                                  "auth": "SSH key", "via": "tailscale-funnel"}
+              and info["ssh"] == "ssh -p 443 admin@ssh-commandor.tail6c5fad.ts.net"
+              and info["tailscale"] == "ssh -p 2222 admin@ssh-commandor.tail6c5fad.ts.net"
+              and "cloudflared" in info["cloudflared"], str(info))
+        motd = gwweb.render_motd(status, user="admin")
+        check("motd: Termius 443 before tailnet/cloudflared, tools listed",
+              "Termius: Host" in motd and "Port 443" in motd
+              and motd.index("Port 443") < motd.index("ssh -p 2222")
+              < motd.index("Fallback:")
+              and "neofetch" in motd and "pip install --user" in motd
+              and "No apt/sudo" in motd, motd[-600:])
+        dockerfile = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "Dockerfile"), encoding="utf-8").read()
+        check("dockerfile: tailscale stage + binaries copied",
+              "FROM tailscale/tailscale:latest AS tailscale" in dockerfile
+              and "COPY --from=tailscale /usr/local/bin/tailscale" in dockerfile
+              and "COPY --from=tailscale /usr/local/bin/tailscaled" in dockerfile)
+        for tool in ("neofetch", "git", "curl", "wget", "nano", "vim-tiny",
+                     "htop", "zip", "unzip", "python3-pip", "nodejs", "npm"):
+            check(f"dockerfile: preinstalls {tool}",
+                  ("        " + tool + " \\") in dockerfile)
+        check("dockerfile: tsnet only when TSNET_ENABLED=1",
+              r'\"$TSNET_ENABLED\" = 1' in dockerfile)
+        shell_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "gwshell.py"), encoding="utf-8").read()
+        check("shell: ~/.local/bin first on PATH",
+              '".local", "bin"' in shell_src and shell_src.count('env["PATH"]') == 2)
+    finally:
+        for k, v in _saved_ts.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
 
 
     print(f"\n{PASS} passed, {FAIL} failed")

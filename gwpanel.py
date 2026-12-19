@@ -267,14 +267,8 @@ class Panel:
         if server.get("type") == "bot":
             out["usage_bytes"] = C.directory_usage(self.workspace(server))
         if server.get("type") == "ssh-vps":
-            ts = C.tsnet_address()
-            node = ts.get("address") or "ssh-commandor.<your-tailnet>.ts.net"
-            port = ts.get("port") or 2222
-            out["connect"] = {
-                "tailscale": f"ssh -p {port} {server['owner']}@{node}",
-                "cloudflared": ('ssh -o ProxyCommand="cloudflared access ssh --hostname %h" '
-                                f"{server['owner']}@{C.ssh_hostname()}"),
-            }
+            # Termius :443 first, tailnet :2222, cloudflared fallback last.
+            out["connect"] = C.connect_info(server["owner"])
         return out
 
     def list_servers(self, name: str) -> dict:
@@ -974,7 +968,10 @@ function renderServers(){
         "<textarea class='inp mono' id='env-"+s.id+"' placeholder='BOT_TOKEN=...'></textarea>"+
         "<div style='margin-top:8px'><button class='btn' onclick=\"saveSettings('"+s.id+"')\">Save command & env</button></div>";
     }else{
-      html+="<pre>"+esc(s.connect.tailscale)+"\n"+esc(s.connect.cloudflared)+"</pre>"+
+      var t=s.connect.termius||{};
+      html+="<div class='sub'><b>Termius easy connect</b> — no Tailscale/cloudflared app:</div>"+
+        "<pre>Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+"\nAuth: SSH key\n\n"+
+        esc(s.connect.ssh)+"\nTailnet: "+esc(s.connect.tailscale)+"\nFallback: "+esc(s.connect.cloudflared)+"</pre>"+
         "<label>Replace SSH public key</label><textarea class='inp mono' id='key-"+s.id+"' placeholder='ssh-ed25519 AAAA...'></textarea>"+
         "<div class='row' style='justify-content:flex-start;margin-top:8px'>"+
         "<button class='btn' onclick=\"saveKey('"+s.id+"')\">Update key</button>"+

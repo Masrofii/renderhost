@@ -1007,6 +1007,130 @@ def tsnet_address() -> dict:
     return {"address": lines[0], "port": port}
 
 
+def tailscale_auth_key() -> str:
+    """One Tailscale auth key, either env name (TS_AUTH_KEY wins)."""
+    return (os.environ.get("TS_AUTH_KEY", "").strip()
+            or os.environ.get("TAILSCALE_AUTHKEY", "").strip())
+
+
+def tailscale_hostname() -> str:
+    host = os.environ.get("TAILSCALE_HOSTNAME", "").strip().lower()
+    return host if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", host or "") else "ssh-commandor"
+
+
+def tailscale_configured() -> bool:
+    """Either env name counts; TS_AUTH_KEY wins (see tailscale_auth_key)."""
+    return bool(tailscale_auth_key())
+
+
+def tsnet_enabled() -> bool:
+    """Legacy tsnet sidecar is opt-in only: running it beside tailscaled
+    would join a second node with the same hostname. Set TSNET_ENABLED=1
+    to re-enable it (and then tailscaled/Funnel should stay off)."""
+    return os.environ.get("TSNET_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def tailscale_up_args(auth_key: str = "") -> list:
+    args = ["up", f"--hostname={tailscale_hostname()}", "--accept-dns=false"]
+    if auth_key:
+        args.append("--authkey=" + auth_key)
+    return args
+
+
+def tailscale_serve_args() -> list:
+    """Tailnet-only raw TCP 2222 -> sshd (what the tsnet sidecar used to do)."""
+    return ["serve", "--bg", "--yes", "--tcp=2222", "tcp://127.0.0.1:22"]
+
+
+def tailscale_funnel_args() -> list:
+    """Public raw-TCP Funnel on 443/8443/10000 -> sshd :22.
+
+    Exact CLI form (Tailscale >=1.52):
+      tailscale funnel --bg --yes --tcp=443 tcp://127.0.0.1:22
+    NOTE: Funnel's public ingress is TLS/SNI-routed, so a plain-SSH
+    client may be refused at the ingress even when this is configured;
+    health reports funnel configured, not plain-SSH verified."""
+    return ["funnel", "--bg", "--yes",
+            f"--tcp={tailscale_funnel_port()}", "tcp://127.0.0.1:22"]
+
+
+def tailscale_funnel_port() -> int:
+    """Funnel only accepts 443/8443/10000; default 443 (Termius-friendly)."""
+    try:
+        port = int(os.environ.get("TAILSCALE_FUNNEL_PORT", "443"))
+    except ValueError:
+        return 443
+    return port if port in (443, 8443, 10000) else 443
+
+
+def tailscale_address() -> dict:
+    """Node MagicDNS name written by the tailscaled bootstrap
+    (state/tailscale/fqdn.txt), falling back to the legacy tsnet sidecar
+    address so an existing node name keeps showing during migration."""
+    path = os.path.join(state_dir(), "tailscale", "fqdn.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+    except OSError:
+        lines = []
+    if lines and re.fullmatch(r"[A-Za-z0-9._-]+", lines[0]):
+        return {"address": lines[0].rstrip("."), "port": tailscale_funnel_port(),
+                "tailnet_port": 2222}
+    legacy = tsnet_address()
+    if legacy.get("address"):
+        return {"address": legacy["address"], "port": tailscale_funnel_port(),
+                "tailnet_port": int(legacy.get("port") or 2222)}
+    return {}
+
+
+def public_ssh_address() -> dict:
+    """Public raw-TCP SSH endpoint from the Pinggy relay
+    (state/public_ssh.json: {host, port, provider, updated_at}). {} until
+    the relay has an address. This is the plain-SSH Termius endpoint:
+    Funnel's public side is TLS, so plain SSH cannot use it directly."""
+    doc = read_json(os.path.join(state_dir(), "public_ssh.json"), {}) or {}
+    host = str(doc.get("host") or "").strip()
+    try:
+        port = int(doc.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", host or "") or not (1 <= port <= 65535):
+        return {}
+    return {"host": host, "port": port,
+            "provider": str(doc.get("provider") or "pinggy"),
+            "updated_at": doc.get("updated_at")}
+
+
+def connect_info(username: str = "user") -> dict:
+    """Ordered connect instructions: Termius first (public TCP relay when
+    present, else Funnel node :443, no Tailscale/cloudflared app on the
+    client), then tailnet :2222, cloudflared fallback last."""
+    user = username or "user"
+    ts = tailscale_address()
+    node = ts.get("address") or f"{tailscale_hostname()}.<your-tailnet>.ts.net"
+    funnel_port = int(ts.get("port") or tailscale_funnel_port())
+    pub = public_ssh_address()
+    info = {
+        "termius": {
+            "host": pub.get("host") or node,
+            "port": int(pub.get("port") or funnel_port),
+            "username": user,
+            "auth": "SSH key",
+            "via": "public-tcp-relay" if pub else "tailscale-funnel",
+        },
+        "ssh": (f"ssh -p {pub['port']} {user}@{pub['host']}" if pub
+                else f"ssh -p {funnel_port} {user}@{node}"),
+        "funnel": f"ssh -p {funnel_port} {user}@{node}",
+        "tailscale": f"ssh -p 2222 {user}@{node}",
+        "cloudflared": ('ssh -o ProxyCommand="cloudflared access ssh --hostname %h" '
+                        f"{user}@{ssh_hostname()}"),
+        "node": node,
+        "funnel_port": funnel_port,
+        "public": pub,
+    }
+    return info
+
+
 def collect_status_offline(username: str | None = None) -> dict:
     """Build a status payload from persisted state files (used by MOTD / CLI).
 
@@ -1056,7 +1180,8 @@ def collect_status_offline(username: str | None = None) -> dict:
         "network": net,
         "resources": resources,
         "users": user_stats,
-        "relay": {"tsnet": tsnet_address()},
+        "relay": {"tsnet": tsnet_address(), "tailscale": tailscale_address(),
+                  "public_ssh": public_ssh_address(), "connect": connect_info(username or "user")},
         "health": health,
         "host_key_fingerprint": health.get("host_key_fingerprint") or read_pid_fingerprint(),
         "current_user": username,

@@ -195,6 +195,10 @@ def run_interactive() -> int:
         sys.stdout.flush()
     env = os.environ.copy()
     env["GW_QUOTA_MB"] = str(quota_mb)
+    env["HOME"] = home
+    # pip --user / npm --prefix ~/.local binaries, then preinstalled tools.
+    env["PATH"] = (os.path.join(home, ".local", "bin")
+                   + ":/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
     env.setdefault("PS1", "\\u@gw:\\w\\$ ")
     if sys.stdin.isatty() and sys.stdout.isatty():
         os.execvpe("/bin/bash", ["/bin/bash", "-i"], env)
@@ -220,6 +224,9 @@ def run_command(command: str) -> int:
     _set_limits(quota_mb)
     env = os.environ.copy()
     env["GW_QUOTA_MB"] = str(quota_mb)
+    env["HOME"] = home
+    env["PATH"] = (os.path.join(home, ".local", "bin")
+                   + ":/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
     os.execvpe("/bin/bash", ["/bin/bash", "-c", command], env)
     return 0
 

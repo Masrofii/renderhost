@@ -49,11 +49,39 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   CSRF header required on panel POSTs). Bot processes run in their own
   process group with file-size/CPU/nofile rlimits, as the customer's isolated
   Linux user when one exists, otherwise as the container user.
-- **Optional Tailscale direct connect** (`TS_AUTH_KEY`): the tsnet sidecar
-  baked into the image joins your tailnet as `ssh-commandor`, listens on
-  tailnet port 2222 and forwards to sshd on 127.0.0.1:22, so any client on
-  the same tailnet connects with `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net`
-  — no local `cloudflared`. The homepage shows the real node name once joined.
+- **Easy Termius connect (no client apps)**: `tailscale`/`tailscaled` are
+  baked into the image (official `tailscale/tailscale` stage) and supervised
+  by `gateway.py` in userspace mode, state persisted in
+  `/data/state/tailscale`. On every start it idempotently runs
+  `tailscale up --hostname=ssh-commandor` (auth key from `TS_AUTH_KEY` or
+  legacy `TAILSCALE_AUTHKEY` — either name, one key),
+  `tailscale serve --bg --yes --tcp=2222 tcp://127.0.0.1:22` (tailnet), and
+  `tailscale funnel --bg --yes --tcp=443 tcp://127.0.0.1:22` (public).
+  Connect order everywhere (homepage, panel, MOTD): **1. Termius** —
+  Host `ssh-commandor.<tailnet>.ts.net`, Port `443`, username + SSH key
+  (`ssh -p 443 <user>@ssh-commandor.<tailnet>.ts.net`); **2. tailnet**
+  `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net`; **3. cloudflared**
+  fallback. The real node name is captured from `tailscale status --json`
+  into `state/tailscale/fqdn.txt` and shown on the homepage/panel/MOTD;
+  `/health` + `/api/status` report `tailscale.funnel/serve/error` honestly
+  (configured ≠ plain-SSH verified: Funnel's public ingress is TLS/SNI
+  routed, so a plain-SSH client may still be refused there — verify live
+  after deploy, keep the fallbacks until then).
+  **Admin toggle required once**: in the Tailscale admin console enable
+  MagicDNS + HTTPS certificates, and grant the `funnel` node attribute in
+  the tailnet policy (Access Controls), e.g.
+  `"nodeAttrs": [{"target": ["autogroup:member"], "attr": ["funnel"]}]`
+  (or target the node/tag). Without it the funnel command fails and the
+  error shows in health/logs. If the old tsnet node still exists, the new
+  tailscaled node may join as `ssh-commandor-1` (captured name is used) or
+  fail if the auth key was one-time/consumed — use a reusable auth key or
+  delete the old node in the admin console. The legacy tsnet sidecar is
+  **opt-in only** (`TSNET_ENABLED=1`) so only one node joins.
+- **VPS tools preinstalled** (SSH users are non-root — no `apt`/`sudo`
+  inside): `neofetch git curl wget nano vim-tiny htop zip unzip
+  python3 python3-pip nodejs npm`. Install your own with
+  `pip install --user <pkg>` or `npm install -g --prefix ~/.local <pkg>`;
+  `~/.local/bin` is first on `PATH`.
 
 ## Environment variables
 
@@ -63,10 +91,11 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `GATEWAY_USERS` | yes | JSON: `{"admin":{"pubkeys":["ssh-ed25519 AAAA..."],"quota_mb":128}}` |
 | `GATEWAY_ADMIN_TOKEN` | optional | Enables the admin API + `/admin` actions: `GET/POST/DELETE /admin/users`, `GET /admin/logs`, `POST /admin/repair` (`X-Admin-Token` header, `component=sshd|cloudflared|tailscale`), `GET /admin/diagnostics`, panel admin `GET /admin/panel/users|servers`, `POST /admin/panel/users/plan|suspend`, `POST /admin/panel/servers/<id>/stop|delete` |
 | `PANEL_PAYMENT_INFO` | optional | Payment instructions shown on pricing/dashboard (e.g. crypto address + contact). Paid plans stay manual: customer pays, admin sets the plan in `/admin` |
-| `TS_AUTH_KEY` | optional | Tailscale auth key for the tsnet sidecar baked into the image; enables direct connect `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net` (sidecar forwards to sshd :22). This is the one to set on Render |
-| `TAILSCALE_AUTHKEY` | optional | Legacy Funnel relay in gateway.py (needs tailscaled, not in the image). Do not set both this and `TS_AUTH_KEY` |
-| `TAILSCALE_FUNNEL_PORT` | no | Node port exposed by Tailscale Funnel (default 22 = sshd) |
-| `TAILSCALE_FUNNEL_ARGS` | no | Extra args appended to `tailscale funnel` (e.g. `--tcp` for raw TCP/SSH on port 443) |
+| `TS_AUTH_KEY` | optional | Tailscale auth key for tailscaled (Funnel :443 + tailnet serve :2222). Preferred name; set this one on Render. Use a reusable key |
+| `TAILSCALE_AUTHKEY` | optional | Legacy alias for the same key — either name works, `TS_AUTH_KEY` wins if both set |
+| `TAILSCALE_HOSTNAME` | no | Node hostname (default `ssh-commandor`) |
+| `TAILSCALE_FUNNEL_PORT` | no | Public Funnel TCP port: 443 (default), 8443 or 10000 only |
+| `TSNET_ENABLED` | no | `1` re-enables the legacy tsnet sidecar instead of tailscaled (one node only; then leave the auth key for the sidecar and expect tailnet :2222 only, no Funnel) |
 | `HEALTH_INTERVAL_SEC` | no | Deep health check interval (default 60) |
 | `GATEWAY_QUOTA_CHECK_INTERVAL_SEC` | no | Quota scan interval (default 2) |
 | `GATEWAY_DEFAULT_QUOTA_MB` | no | Default per-user quota when omitted (default 256) |
