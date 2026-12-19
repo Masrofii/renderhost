@@ -124,8 +124,13 @@ def ensure_gw_motd_helper() -> None:
         pass
 
 
+GW_GROUP = "gwusers"
+
+
 def sync_linux_users(users: dict, runtime: "GatewayRuntime") -> None:
     ensure_gw_motd_helper()
+    # Password auth is Match-Group scoped to gateway users in sshd_config.
+    _run_cmd(["groupadd", "-f", GW_GROUP], runtime)
     runtime.log(f"syncing {len(users)} user account(s): {', '.join(users) or '(none)'}")
     for name, entry in users.items():
         if not C.valid_username(name):
@@ -147,20 +152,23 @@ def sync_linux_users(users: dict, runtime: "GatewayRuntime") -> None:
         except KeyError:
             runtime.log(f"user {name} missing after creation")
             continue
-        # OpenSSH with UsePAM=no denies login when the shadow password starts
-        # with "!": "User X not allowed because account is locked". Replace the
-        # useradd placeholder with "*" (no password can ever match, key-only).
-        try:
-            res = subprocess.run(["getent", "shadow", name], capture_output=True,
-                                 text=True, timeout=10)
-            if res.returncode == 0 and res.stdout:
-                fields = res.stdout.strip().split(":")
-                if len(fields) >= 2 and (fields[1].startswith("!") or fields[1] == ""):
-                    un = _run_cmd(["usermod", "-p", "*", name], runtime)
-                    if un.returncode == 0:
-                        runtime.log(f"account unlocked for key-only SSH: {name}")
-        except Exception as exc:
-            runtime.log(f"shadow lock check failed for {name}: {exc}")
+        _run_cmd(["usermod", "-aG", GW_GROUP, name], runtime)
+        # Password login: apply the persisted sha512crypt hash via
+        # chpasswd -e (hash on stdin, never argv/logs). No hash -> "*"
+        # (no password can match; also unlocks the account for key login,
+        # since UsePAM=no denies "!" locked accounts).
+        pw_hash = entry.get("password_hash") or ""
+        if C.valid_password_hash(pw_hash):
+            res = subprocess.run(["chpasswd", "-e"], input=f"{name}:{pw_hash}\n",
+                                 capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                runtime.log(f"chpasswd failed for {name} rc={res.returncode}")
+            else:
+                runtime.log(f"password login enabled: {name}")
+        else:
+            un = _run_cmd(["usermod", "-p", "*", name], runtime)
+            if un.returncode != 0:
+                runtime.log(f"password disable failed for {name}")
         uid, gid = pw.pw_uid, pw.pw_gid
         os.makedirs(home, exist_ok=True)
         os.chown(home, uid, gid)
@@ -193,7 +201,8 @@ def sync_linux_users(users: dict, runtime: "GatewayRuntime") -> None:
                 )
             os.chown(bashrc, uid, gid)
             os.chmod(bashrc, 0o644)
-        runtime.log(f"user ready: {name} (uid={uid}, home={home}, quota={entry['quota_mb']}MB, keys={len(key_lines)})")
+        runtime.log(f"user ready: {name} (uid={uid}, home={home}, quota={entry['quota_mb']}MB, "
+                    f"keys={len(key_lines)}, password_login={bool(entry.get('password_login'))})")
 
 
 def ensure_host_keys(runtime: "GatewayRuntime") -> str:
@@ -247,6 +256,8 @@ def write_sshd_config(users: dict) -> str:
         "PidFile /run/sshd.pid",
         f"HostKey {key_path}",
         "PermitRootLogin no",
+        # Password auth only for gateway users (Match block at the end);
+        # everyone else (incl. root/system) gets no password path at all.
         "PasswordAuthentication no",
         "KbdInteractiveAuthentication no",
         "PubkeyAuthentication yes",
@@ -269,12 +280,21 @@ def write_sshd_config(users: dict) -> str:
         "Banner none",
         "MaxAuthTries 3",
         "MaxSessions 4",
+        "MaxStartups 10:30:60",
+        "PerSourceMaxStartups 3",
         "LoginGraceTime 30",
         "ClientAliveInterval 30",
         "ClientAliveCountMax 3",
         "TCPKeepAlive yes",
         "AcceptEnv LANG LC_*",
         "Subsystem sftp internal-sftp",
+        "",
+        f"Match Group {GW_GROUP}",
+        "    PasswordAuthentication yes",
+        "    KbdInteractiveAuthentication yes",
+        "    PubkeyAuthentication yes",
+        "    PermitRootLogin no",
+        "    MaxAuthTries 3",
         "",
     ]
     cfg_path = os.path.join(C.ssh_dir(), "sshd_config")
@@ -698,6 +718,7 @@ class GatewayRuntime:
                 "name": name,
                 "source": "env" if name in env_names else "file",
                 "pubkeys": list(entry.get("pubkeys", [])),
+                "password_login": bool(entry.get("password_login")),
                 "quota_mb": quota_mb,
                 "used_bytes": used,
                 "percent": round(used * 100.0 / max(1, quota_mb * 1048576), 1),
@@ -714,29 +735,76 @@ class GatewayRuntime:
         }
 
     def admin_user_upsert(self, payload: dict) -> tuple[int, dict]:
+        """Create/update an SSH user. Payload: name, pubkeys?, quota_mb?,
+        password? (set SSH password), generate_password? (bool, returned
+        once as generated_password), disable_password? (bool).
+        At least one auth method (key or password) must remain."""
         name = str(payload.get("name", "")).strip().lower()
         has_pubkeys = "pubkeys" in payload
         pubkeys = payload.get("pubkeys")
         quota_mb = payload.get("quota_mb")
-        if not has_pubkeys and quota_mb is None:
-            return 400, {"ok": False, "error": "nothing to update (provide pubkeys and/or quota_mb)"}
+        set_password = payload.get("password")
+        generate = bool(payload.get("generate_password"))
+        disable_pw = bool(payload.get("disable_password")) or \
+            payload.get("password_login") is False
+        if set_password is not None and not isinstance(set_password, str):
+            return 400, {"ok": False, "error": "password must be a string"}
+        if generate and set_password:
+            return 400, {"ok": False, "error": "provide password or generate_password, not both"}
+        if disable_pw and (generate or set_password):
+            return 400, {"ok": False, "error": "cannot set and disable password together"}
+        pw_action = bool(generate or set_password or disable_pw)
+        if not has_pubkeys and quota_mb is None and not pw_action:
+            return 400, {"ok": False, "error":
+                         "nothing to update (provide pubkeys, quota_mb and/or password)"}
+        generated = None
+        if generate:
+            generated = C.generate_ssh_password()
+            set_password = generated
+        if set_password:
+            err_msg = C.validate_ssh_password(set_password, name)
+            if err_msg:
+                return 400, {"ok": False, "error": err_msg}
         with self.lock:
             env_names = C.env_user_names()
             file_users = C.read_users_file()
-        err = C.admin_upsert_error(name, pubkeys if has_pubkeys else None, quota_mb,
-                                   env_names, file_users)
-        if err:
-            return err[1], {"ok": False, "error": err[0]}
-        with self.lock:
-            if has_pubkeys:
+            hashes = C.read_password_hashes()
+            existing = file_users.get(name, {})
+            existing_keys = list(existing.get("pubkeys", [])) or \
+                list(C.merged_users_config().get(name, {}).get("pubkeys", []))
+            final_keys = C.normalize_pubkeys(pubkeys) if has_pubkeys else existing_keys
+            final_pw_login = bool(hashes.get(name))
+            if set_password:
+                final_pw_login = True
+            if disable_pw:
+                final_pw_login = False
+            if not final_keys and not final_pw_login:
+                return 400, {"ok": False, "error":
+                             "at least one auth method is required: SSH public key or password"}
+            # Env-managed users: keys/quota stay in Render env, but a
+            # password-only change is allowed (hash store is separate).
+            env_pw_only = name in env_names and pw_action and not has_pubkeys \
+                and quota_mb is None
+            if name in env_names and not env_pw_only:
+                return 409, {"ok": False, "error":
+                             "user is defined in the GATEWAY_USERS env; change the Render env instead"}
+            if not env_pw_only:
+                err = C.admin_upsert_error(
+                    name, pubkeys if has_pubkeys else None, quota_mb,
+                    env_names, file_users, allow_no_keys=final_pw_login)
+                if err:
+                    return err[1], {"ok": False, "error": err[0]}
                 base_quota = quota_mb if quota_mb is not None else \
-                    file_users.get(name, {}).get("quota_mb", C.default_quota_mb())
-                file_users[name] = C.parse_user_entry({"pubkeys": pubkeys, "quota_mb": base_quota})
-            else:
-                existing = file_users.get(name)
-                if existing is not None:
-                    existing["quota_mb"] = int(quota_mb)
-            C.write_users_file(file_users)
+                    existing.get("quota_mb", C.default_quota_mb())
+                file_users[name] = {"pubkeys": final_keys, "quota_mb": int(base_quota),
+                                    "password_login": final_pw_login}
+            if set_password:
+                hashes[name] = C.hash_ssh_password(set_password)
+                C.write_password_hashes(hashes)
+            elif disable_pw and hashes.pop(name, None) is not None:
+                C.write_password_hashes(hashes)
+            if not env_pw_only:
+                C.write_users_file(file_users)
             merged = C.merged_users_config()
             self.users = merged
             try:
@@ -748,8 +816,13 @@ class GatewayRuntime:
             except Exception as exc:
                 self.log(f"admin upsert sshd config error: {exc}")
             self.request_repair("sshd", f"admin user upsert {name}")
-        self.log(f"ADMIN upsert user={name} quota_mb={quota_mb} pubkeys={'updated' if has_pubkeys else 'kept'}")
-        return 200, {"ok": True, "user": name}
+        self.log(f"ADMIN upsert user={name} quota_mb={quota_mb} "
+                 f"pubkeys={'updated' if has_pubkeys else 'kept'} "
+                 f"password_login={final_pw_login}")
+        obj = {"ok": True, "user": name, "password_login": final_pw_login}
+        if generated:
+            obj["generated_password"] = generated  # shown once, never stored
+        return 200, obj
 
     def admin_user_delete(self, name: str) -> tuple[int, dict]:
         name = str(name or "").strip().lower()
@@ -763,6 +836,9 @@ class GatewayRuntime:
         with self.lock:
             file_users.pop(name, None)
             C.write_users_file(file_users)
+            hashes = C.read_password_hashes()
+            if hashes.pop(name, None) is not None:
+                C.write_password_hashes(hashes)
             merged = C.merged_users_config()
             self.users = merged
             res = _run_cmd(["userdel", name], None)  # no -r: keep the user's data folder
@@ -847,7 +923,8 @@ class GatewayRuntime:
             users_cfg = dict(self.users)
         users = []
         for name, entry in users_cfg.items():
-            info: dict = {"name": name, "configured_quota_mb": entry.get("quota_mb")}
+            info: dict = {"name": name, "configured_quota_mb": entry.get("quota_mb"),
+                          "password_login": bool(entry.get("password_login"))}
             try:
                 pw = pwd.getpwnam(name)
                 info.update({"uid": pw.pw_uid, "gid": pw.pw_gid, "home": pw.pw_dir,
@@ -1135,6 +1212,7 @@ class GatewayRuntime:
                 "percent": percent,
                 "over_quota": used > quota_bytes,
                 "cleanup_active": bool(u.get("cleanup_active")),
+                "password_login": bool(entry.get("password_login")),
             })
         health.setdefault("interval_sec", C.health_interval_sec())
         health.setdefault("quota", {"interval_sec": C.quota_interval_sec(), "over_quota": []})
@@ -1494,7 +1572,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                "application/json", extra=extra)
                     return
                 m = __import__("re").match(
-                    r"^/panel/api/servers/([a-f0-9]+)/(start|stop|restart|delete|settings|ssh-key|files/write|files/upload|files/delete)$",
+                    r"^/panel/api/servers/([a-f0-9]+)/(start|stop|restart|delete|settings|ssh-key|ssh-password|files/write|files/upload|files/delete)$",
                     parsed.path)
                 if not m:
                     self._json(404, {"ok": False, "error": "not found"})
@@ -1508,6 +1586,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     code, obj = panel.update_settings(name, sid, payload)
                 elif action == "ssh-key":
                     code, obj = panel.update_ssh_key(name, sid, payload)
+                elif action == "ssh-password":
+                    code, obj = panel.update_ssh_password(name, sid, payload)
                 elif action == "files/write":
                     code, obj = panel.files_write(name, sid, payload)
                 elif action == "files/upload":

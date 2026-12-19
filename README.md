@@ -7,8 +7,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   - `ssh.commandor.my.id` -> `ssh://localhost:22`
   - `gateway.commandor.my.id` -> `http://localhost:8080` (login/status page + admin manager)
 - **Isolated accounts**: one Linux user per `GATEWAY_USERS` entry, private home
-  `/data/users/<name>` (mode 700), per-user `authorized_keys`, no root, no
-  password auth, no forwarding/X11/agent, per-user folder quota.
+  `/data/users/<name>` (mode 700), per-user `authorized_keys` and/or SSH
+  password login, no root, no forwarding/X11/agent, per-user folder quota.
 - **Quotas**: `RLIMIT_FSIZE` caps any single file at the user's quota; a 2-second
   monitor kills sessions exceeding the total folder quota; the next interactive
   login opens a restricted cleanup shell (`ls`, `du`, `rm`, `rmdir`, ...).
@@ -31,7 +31,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 - **Sellable panel (VPS + bot hosting)**: landing page with plans/pricing at
   `/`, panel accounts at `/register` + `/login`, dashboard at `/panel`.
   Customers choose a plan and create servers: **SSH VPS** (isolated SSH
-  account provisioned instantly with their public key, plan quota) or **bot
+  account provisioned instantly with a public key and/or SSH password,
+  plan quota) or **bot
   server** (Python/Node/Bash/static template in its own workspace, editable
   startup command + env vars, start/stop/restart, console log, file manager
   with 1 MB cap, watchdog auto-restart with backoff). Plans are honest for a
@@ -90,7 +91,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   `tailscale serve --bg --yes --tcp=2222 tcp://127.0.0.1:22` (tailnet), and
   `tailscale funnel --bg --yes --tcp=443 tcp://127.0.0.1:22` (public).
   Connect order everywhere (homepage, panel, MOTD): **1. Termius** —
-  Host `ssh-commandor.<tailnet>.ts.net`, Port `443`, username + SSH key
+  Host `ssh-commandor.<tailnet>.ts.net`, Port `443`, username + SSH
+  password or key
   (`ssh -p 443 <user>@ssh-commandor.<tailnet>.ts.net`); **2. tailnet**
   `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net`; **3. cloudflared**
   fallback. The real node name is captured from `tailscale status --json`
@@ -148,7 +150,7 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   `POST /panel/api/register|login|logout`, `GET /panel/api/me`,
   `POST /panel/api/login/2fa` (authenticator/recovery code after password),
   `POST /panel/api/2fa/setup|enable|disable`,
-  `POST /panel/api/servers`, `POST /panel/api/servers/<id>/start|stop|restart|delete|settings|ssh-key`,
+  `POST /panel/api/servers`, `POST /panel/api/servers/<id>/start|stop|restart|delete|settings|ssh-key|ssh-password`,
   `GET /panel/api/servers/<id>/log|files|files/read`,
   `POST /panel/api/servers/<id>/files/write|upload|delete`;
   admin (owner session or `X-Admin-Token`; cookie mutations need
@@ -161,3 +163,33 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 - `gw-shell` — login shell entrypoint installed as `/usr/local/bin/gw-shell`
 - `Dockerfile` — Debian bookworm + OpenSSH + Python 3 + cloudflared + tailscale
 - `test_gateway.py` — local unit tests (`python test_gateway.py`)
+
+## SSH password login
+
+- Panel SSH VPS create accepts a public key, an SSH password (min 12
+  characters, strength-checked), a generated password (shown once), or
+  key + password — at least one auth method is required. The server card
+  can set/change/generate the password or disable password login (key-only
+  again; disabling is refused if no key remains). Admin SSH user CRUD
+  (`POST /admin/users`) accepts the same `password` /
+  `generate_password` (returned once as `generated_password`) /
+  `disable_password` fields. The public signup-request flow stays key-only.
+- Persistence: plaintext is never stored. Only a sha512crypt hash
+  (`$6$rounds=100000$…`) is kept, in `config/password_hashes.json`
+  (mode 0600, root-only — deliberately separate from `users.json`, which
+  the unprivileged MOTD reads and which only carries `password_login: true`,
+  and from `panel.json`). On every user sync (boot, upsert, delete) the
+  hash is applied to the Linux account with `chpasswd -e` (hash on stdin,
+  never argv/logs), so passwords survive redeploys on the persistent disk.
+  No hash → shadow `*` (password login impossible, key login still works).
+  Hashes are never returned by status/panel/admin/diagnostics payloads
+  (only the `password_login` bool).
+- sshd: `PermitRootLogin no`, password auth **only** inside
+  `Match Group gwusers` (gateway users are added to that group on sync;
+  globally `PasswordAuthentication no`), pubkey auth still works,
+  `PermitEmptyPasswords no`, `MaxAuthTries 3`, `LoginGraceTime 30`,
+  `MaxStartups 10:30:60`, `PerSourceMaxStartups 3`. PAM/faillock is not
+  enabled (`UsePAM no` in this container), so brute-force resistance is
+  strong/generated passwords + the sshd limits above — prefer generated
+  passwords or keys for internet-facing accounts. 2FA (TOTP) protects
+  panel login, not SSH.

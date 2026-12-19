@@ -784,7 +784,7 @@ def main() -> int:
         check("connect: Termius host/port 443 first",
               info["termius"] == {"host": "ssh-commandor.tail6c5fad.ts.net",
                                   "port": 443, "username": "admin",
-                                  "auth": "SSH key", "via": "tailscale-funnel"}
+                                  "auth": "SSH password or key", "via": "tailscale-funnel"}
               and info["ssh"] == "ssh -p 443 admin@ssh-commandor.tail6c5fad.ts.net"
               and info["tailscale"] == "ssh -p 2222 admin@ssh-commandor.tail6c5fad.ts.net"
               and "cloudflared" in info["cloudflared"], str(info))
@@ -819,6 +819,150 @@ def main() -> int:
                 os.environ[k] = v
 
 
+
+
+    # ---- SSH password login: validation, hash store, upsert, panel, sshd ----
+    check("ssh pw: weak/short/common/username rejected",
+          C.validate_ssh_password("short") is not None
+          and C.validate_ssh_password("alllowercase12") is not None
+          and C.validate_ssh_password("Password1234") is not None
+          and C.validate_ssh_password("pwuser", "pwuser") is not None
+          and C.validate_ssh_password("Str0ng!Passw0rd") is None
+          and C.validate_ssh_password("correct horse battery staple") is None)
+    gen1, gen2 = C.generate_ssh_password(), C.generate_ssh_password()
+    check("ssh pw: generated format + strong + unique",
+          len(gen1) == 23 and gen1.count("-") == 3 and gen1 != gen2
+          and C.validate_ssh_password(gen1) is None, gen1)
+    pw_hash = C.hash_ssh_password("Str0ng!Passw0rd")
+    check("ssh pw: sha512crypt hash, no plaintext",
+          C.valid_password_hash(pw_hash) and pw_hash.startswith("$6$")
+          and "Str0ng" not in pw_hash)
+    try:
+        import crypt as _crypt
+        check("ssh pw: hash verifies via crypt",
+              _crypt.crypt("Str0ng!Passw0rd", pw_hash) == pw_hash
+              and _crypt.crypt("wrong-password", pw_hash) != pw_hash)
+    except ImportError:
+        pass
+    C.write_password_hashes({"pwuser": pw_hash, "bad": "not-a-hash", "root": pw_hash})
+    check("ssh pw: hash store 0600 + invalid filtered",
+          C.read_password_hashes() == {"pwuser": pw_hash}
+          and oct(os.stat(C.password_hashes_path()).st_mode)[-3:] == "600")
+    C.write_password_hashes({})
+
+    import gateway as G2
+    cfg_path = G2.write_sshd_config({"pwuser": {"pubkeys": [], "quota_mb": 128,
+                                               "password_login": True}})
+    cfg = open(cfg_path).read()
+    check("sshd: password only in Match Group, root no, limits",
+          "PermitRootLogin no" in cfg and "MaxAuthTries 3" in cfg
+          and "LoginGraceTime 30" in cfg and "MaxStartups 10:30:60" in cfg
+          and "PerSourceMaxStartups 3" in cfg
+          and "PermitEmptyPasswords no" in cfg
+          and cfg.index("PasswordAuthentication no") < cfg.index("Match Group gwusers")
+          < cfg.index("PasswordAuthentication yes")
+          and "PubkeyAuthentication yes" in cfg, cfg)
+
+    os.environ.pop("GATEWAY_USERS", None)
+    rt2 = object.__new__(G2.GatewayRuntime)
+    rt2.lock = _threading.RLock(); rt2.log = lambda msg: None
+    rt2.request_repair = lambda *a: None; rt2.users = {}; rt2.usage = {}
+    rt2.ssh_config_path = cfg_path
+    _sync_calls = []
+    _orig_sync, _orig_cfg = G2.sync_linux_users, G2.write_sshd_config
+    G2.sync_linux_users = lambda users, runtime: _sync_calls.append(
+        {k: dict(v) for k, v in users.items()})
+    G2.write_sshd_config = lambda users: cfg_path
+    try:
+        code, obj = rt2.admin_user_upsert(
+            {"name": "pwuser", "password": "Str0ng!Passw0rd", "quota_mb": 256})
+        users_json = open(C.users_config_path()).read()
+        stored_hash = C.read_password_hashes().get("pwuser", "")
+        check("admin: password-only user created, hash only in 0600 store",
+              code == 200 and obj["password_login"] is True
+              and C.valid_password_hash(stored_hash)
+              and stored_hash not in users_json and "Str0ng" not in users_json
+              and '"password_login": true' in users_json
+              and _sync_calls[-1]["pwuser"]["password_hash"] == stored_hash,
+              f"{code} {obj}")
+        listed = rt2.admin_list_users()
+        check("admin: list shows bool, never hash/plaintext",
+              any(u["name"] == "pwuser" and u["password_login"] for u in listed["users"])
+              and stored_hash not in json.dumps(listed)
+              and "Str0ng" not in json.dumps(listed))
+        check("status: offline payload has no hash/plaintext",
+              stored_hash not in json.dumps(C.collect_status_offline("pwuser"))
+              and "Str0ng" not in json.dumps(C.collect_status_offline("pwuser")))
+        check("admin: weak password + no-auth-method rejected",
+              rt2.admin_user_upsert({"name": "weakpw", "password": "weak"})[0] == 400
+              and rt2.admin_user_upsert({"name": "noauth", "quota_mb": 10})[0] == 400
+              and rt2.admin_user_upsert({"name": "pwuser", "disable_password": True})[0] == 400)
+        code, obj = rt2.admin_user_upsert({"name": "pwuser", "generate_password": True})
+        check("admin: generated password shown once, hash rotated",
+              code == 200 and C.validate_ssh_password(obj.get("generated_password", "")) is None
+              and C.read_password_hashes()["pwuser"] != stored_hash
+              and obj["generated_password"] not in open(C.users_config_path()).read()
+              and obj["generated_password"] not in open(C.password_hashes_path()).read())
+        code, obj = rt2.admin_user_upsert(
+            {"name": "pwuser", "pubkeys": [key1], "disable_password": True})
+        check("admin: disable password with key -> key-only, hash removed",
+              code == 200 and obj["password_login"] is False
+              and "pwuser" not in C.read_password_hashes()
+              and C.merged_users_config()["pwuser"]["password_login"] is False)
+
+        # panel: password-only VPS, change/generate/disable through real upsert
+        panel2 = P.Panel(ssh_upsert=rt2.admin_user_upsert,
+                         ssh_delete=rt2.admin_user_delete)
+        panel2.register({"username": "pwcarol", "password": "hunter2pass"}, ip="5.6.7.8")
+        check("panel: ssh-vps neither key nor password rejected",
+              panel2.create_server("pwcarol", {"name": "v1", "type": "ssh-vps"})[0] == 400
+              and panel2.create_server("pwcarol", {"name": "v1", "type": "ssh-vps",
+                                                   "password": "weak"})[0] == 400)
+        code, obj = panel2.create_server(
+            "pwcarol", {"name": "v1", "type": "ssh-vps", "password": "Str0ng!Passw0rd"})
+        pvps = obj.get("server", {})
+        panel_json = open(P.panel_path()).read()
+        check("panel: ssh-vps password-only created, secret not in panel.json",
+              code == 201 and pvps.get("password_login") is True
+              and pvps.get("has_pubkey") is False
+              and pvps["connect"]["termius"]["auth"] == "SSH password or key"
+              and "Str0ng" not in panel_json
+              and C.read_password_hashes()["pwcarol"] not in panel_json
+              and C.read_password_hashes()["pwcarol"] not in json.dumps(obj),
+              f"{code} {obj}")
+        code, obj = panel2.update_ssh_password("pwcarol", pvps["id"],
+                                               {"generate_password": True})
+        check("panel: generate SSH password shown once",
+              code == 200 and C.validate_ssh_password(obj.get("generated_password", "")) is None
+              and obj["generated_password"] not in open(P.panel_path()).read())
+        check("panel: disable password without key refused",
+              panel2.update_ssh_password("pwcarol", pvps["id"],
+                                         {"disable_password": True})[0] == 400)
+        check("panel: add key then disable password -> key-only",
+              panel2.update_ssh_key("pwcarol", pvps["id"], {"pubkey": _mkkey(b"\x07")})[0] == 200
+              and panel2.update_ssh_password("pwcarol", pvps["id"],
+                                             {"disable_password": True})[0] == 200
+              and "pwcarol" not in C.read_password_hashes())
+        os.environ["GATEWAY_USERS"] = json.dumps(
+            {"envboss": {"pubkeys": [_mkkey(b"\x08")], "quota_mb": 64}})
+        check("admin: env user password-only set allowed, keys/quota still env",
+              rt2.admin_user_upsert({"name": "envboss",
+                                     "password": "Str0ng!Passw0rd"})[0] == 200
+              and C.merged_users_config()["envboss"]["password_login"] is True
+              and rt2.admin_user_upsert({"name": "envboss", "quota_mb": 10})[0] == 409
+              and rt2.admin_user_upsert({"name": "envboss",
+                                         "disable_password": True})[0] == 200)
+        os.environ.pop("GATEWAY_USERS", None)
+        dash2 = P.render_dashboard()
+        check("panel: dashboard has SSH password controls",
+              "Generate password" in dash2 and "Disable password login" in dash2
+              and "cGenPw" in dash2 and "ssh-password" in dash2)
+        admin_html = gwweb.render_admin(status)
+        check("admin: page has SSH password controls",
+              "fGenPw" in admin_html and "Disable password login" in admin_html
+              and "password_login" in admin_html)
+    finally:
+        G2.sync_linux_users, G2.write_sshd_config = _orig_sync, _orig_cfg
 
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1

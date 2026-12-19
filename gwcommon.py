@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -66,6 +67,14 @@ def users_config_path() -> str:
 
 def signup_requests_path() -> str:
     return os.path.join(config_dir(), "signup_requests.json")
+
+
+def password_hashes_path() -> str:
+    """SSH password hashes (sha512crypt), root-only. Kept OUT of users.json
+    (which the unprivileged MOTD reads) and out of panel.json; users.json
+    only carries the password_login bool. Applied via `chpasswd -e` on
+    every user sync so passwords survive container redeploys."""
+    return os.path.join(config_dir(), "password_hashes.json")
 
 
 def health_file() -> str:
@@ -210,7 +219,9 @@ def parse_user_entry(value, default_quota: int | None = None) -> dict:
         default_quota = default_quota_mb()
     quota = default_quota
     raw_keys = None
+    password_login = False
     if isinstance(value, dict):
+        password_login = bool(value.get("password_login"))
         for qk in ("quota_mb", "quota", "quotaMB"):
             if qk in value and value[qk] is not None:
                 try:
@@ -224,7 +235,91 @@ def parse_user_entry(value, default_quota: int | None = None) -> dict:
                 break
     else:
         raw_keys = value
-    return {"pubkeys": normalize_pubkeys(raw_keys), "quota_mb": quota}
+    return {"pubkeys": normalize_pubkeys(raw_keys), "quota_mb": quota,
+            "password_login": password_login}
+
+
+# --------------------------------------------------------------------------- SSH passwords
+SSH_PASSWORD_MIN = 12
+SSH_PASSWORD_MAX = 128
+_PASSWORD_HASH_RE = re.compile(r"^\$6\$(rounds=\d+\$)?[./A-Za-z0-9]{8,16}\$[./A-Za-z0-9]{86}$")
+_COMMON_PASSWORDS = {
+    "password1234", "password12345", "123456789012", "qwerty123456",
+    "letmein12345", "admin1234567", "changeme1234", "iloveyou1234",
+}
+
+
+def valid_password_hash(value) -> bool:
+    return isinstance(value, str) and bool(_PASSWORD_HASH_RE.match(value))
+
+
+def validate_ssh_password(password, username: str = "") -> str | None:
+    """Return an error message, or None when the SSH password is acceptable."""
+    if not isinstance(password, str) or not password:
+        return "password is required"
+    if len(password) < SSH_PASSWORD_MIN:
+        return f"SSH password must be at least {SSH_PASSWORD_MIN} characters"
+    if len(password) > SSH_PASSWORD_MAX:
+        return f"SSH password must be at most {SSH_PASSWORD_MAX} characters"
+    if any(ord(c) < 32 or ord(c) == 127 for c in password):
+        return "SSH password must not contain control characters"
+    if password.strip() != password:
+        return "SSH password must not start or end with a space"
+    if username and password.lower() == username.lower():
+        return "SSH password must not equal the username"
+    if password.lower() in _COMMON_PASSWORDS:
+        return "that password is too common"
+    classes = sum(bool(re.search(p, password)) for p in
+                  (r"[a-z]", r"[A-Z]", r"[0-9]", r"[^A-Za-z0-9]"))
+    if classes < 3 and len(password) < 20:
+        return ("SSH password needs at least 3 of: lowercase, uppercase, "
+                "digit, symbol (or 20+ characters)")
+    return None
+
+
+def generate_ssh_password() -> str:
+    """Strong one-time password shown once: 4 groups of 5, unambiguous chars."""
+    alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    while True:
+        groups = ["".join(secrets.choice(alphabet) for _ in range(5))
+                  for _ in range(4)]
+        pw = "-".join(groups)
+        if validate_ssh_password(pw) is None:
+            return pw
+
+
+def hash_ssh_password(password: str) -> str:
+    """sha512crypt hash for shadow / chpasswd -e. Plaintext is never stored."""
+    try:
+        import crypt  # stdlib on the image's Python 3.11; removed in 3.13
+        salt = crypt.mksalt(crypt.METHOD_SHA512, rounds=100000)
+        hashed = crypt.crypt(password, salt)
+    except (ImportError, AttributeError, ValueError):
+        hashed = None
+    if not valid_password_hash(hashed):
+        # Fallback: openssl passwd reads the password from stdin (not argv).
+        res = subprocess.run(["openssl", "passwd", "-6", "-stdin"],
+                             input=password + "\n", capture_output=True,
+                             text=True, timeout=30)
+        hashed = (res.stdout or "").strip()
+    if not valid_password_hash(hashed):
+        raise RuntimeError("could not hash SSH password")
+    return hashed
+
+
+def read_password_hashes() -> dict:
+    raw = read_json(password_hashes_path(), {})
+    if not isinstance(raw, dict):
+        return {}
+    return {n: h for n, h in raw.items()
+            if valid_username(n) and valid_password_hash(h)}
+
+
+def write_password_hashes(hashes: dict) -> None:
+    clean = {n: h for n, h in (hashes or {}).items()
+             if valid_username(n) and valid_password_hash(h)}
+    os.makedirs(config_dir(), exist_ok=True)
+    atomic_write_json(password_hashes_path(), clean, mode=0o600)
 
 
 def read_users_file() -> dict:
@@ -236,7 +331,7 @@ def read_users_file() -> dict:
         if not valid_username(name):
             continue
         entry = parse_user_entry(value)
-        if entry["pubkeys"]:
+        if entry["pubkeys"] or entry["password_login"]:
             out[name] = entry
     return out
 
@@ -252,7 +347,7 @@ def merged_users_config() -> dict:
                 if not valid_username(name):
                     continue
                 entry = parse_user_entry(value, default_q)
-                if entry["pubkeys"]:
+                if entry["pubkeys"] or entry["password_login"]:
                     merged[name] = entry
     raw_env = os.environ.get("GATEWAY_USERS", "").strip()
     if raw_env:
@@ -265,13 +360,25 @@ def merged_users_config() -> dict:
                 if not valid_username(name):
                     continue
                 entry = parse_user_entry(value, default_q)
+                if name in merged and not (isinstance(value, dict)
+                                           and "password_login" in value):
+                    entry["password_login"] = merged[name]["password_login"]
                 if not entry["pubkeys"] and name in merged:
                     entry["pubkeys"] = list(merged[name]["pubkeys"])
                     if isinstance(value, dict) and not any(
                             qk in value for qk in ("quota_mb", "quota", "quotaMB")):
                         entry["quota_mb"] = merged[name]["quota_mb"]
-                if entry["pubkeys"]:
+                if entry["pubkeys"] or entry["password_login"]:
                     merged[name] = entry
+    # Attach hashes for the internal sync path only. Callers that expose
+    # user data must pick fields explicitly (never dump entries raw).
+    hashes = read_password_hashes()
+    for name, entry in merged.items():
+        if name in hashes:
+            entry["password_hash"] = hashes[name]
+            entry["password_login"] = True
+        else:
+            entry["password_login"] = False
     return dict(sorted(merged.items()))
 
 
@@ -280,10 +387,12 @@ def write_users_file(users: dict) -> None:
     for name, entry in users.items():
         if not valid_username(name):
             continue
-        if entry.get("pubkeys"):
+        if entry.get("pubkeys") or entry.get("password_login"):
+            # Bool only here; the hash lives in password_hashes.json (0600).
             normalized[name] = {
-                "pubkeys": normalize_pubkeys(entry["pubkeys"]),
+                "pubkeys": normalize_pubkeys(entry.get("pubkeys")),
                 "quota_mb": max(1, int(entry.get("quota_mb", default_quota_mb()))),
+                "password_login": bool(entry.get("password_login")),
             }
     os.makedirs(config_dir(), exist_ok=True)
     atomic_write_json(users_config_path(), normalized, mode=0o644)
@@ -310,20 +419,22 @@ def env_user_names() -> list[str]:
 ADMIN_MAX_QUOTA_MB = 4096
 
 
-def admin_upsert_error(name, pubkeys, quota_mb, env_names, file_users) -> tuple[str, int] | None:
+def admin_upsert_error(name, pubkeys, quota_mb, env_names, file_users,
+                       allow_no_keys: bool = False) -> tuple[str, int] | None:
     """Validate an admin user create/update. Returns (message, http_code) or None when ok.
 
     pubkeys=None means "leave existing keys unchanged" (update-only edit).
+    allow_no_keys=True when a password login will exist instead of a key.
     """
     if not valid_username(name):
         return ("invalid username (lowercase a-z0-9_- , no reserved names)", 400)
     if name in (env_names or []):
         return ("user is defined in the GATEWAY_USERS env; change the Render env instead", 409)
-    if pubkeys is not None:
+    if pubkeys is not None and not allow_no_keys:
         keys = normalize_pubkeys(pubkeys)
         if not keys:
-            return ("at least one valid SSH public key is required", 400)
-    if pubkeys is None and name not in file_users:
+            return ("at least one valid SSH public key or an SSH password is required", 400)
+    if pubkeys is None and name not in file_users and not allow_no_keys:
         return ("user does not exist", 404)
     if quota_mb is not None:
         try:
@@ -1115,7 +1226,7 @@ def connect_info(username: str = "user") -> dict:
             "host": pub.get("host") or node,
             "port": int(pub.get("port") or funnel_port),
             "username": user,
-            "auth": "SSH key",
+            "auth": "SSH password or key",
             "via": "public-tcp-relay" if pub else "tailscale-funnel",
         },
         "ssh": (f"ssh -p {pub['port']} {user}@{pub['host']}" if pub

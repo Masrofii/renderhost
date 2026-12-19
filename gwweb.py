@@ -207,7 +207,7 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
     term = conn.get("termius") or {}
     out.append(paint("0;36", "  Connect easy (Termius, no Tailscale/cloudflared app):"))
     out.append(f"    Termius: Host {term.get('host')}  Port {term.get('port')}  "
-               f"Username {cur or 'user'}  Auth: SSH key")
+               f"Username {cur or 'user'}  Auth: SSH password or key")
     out.append(f"    ssh -p {term.get('port')} {cur or 'user'}@{term.get('host')}")
     out.append(f"    On your tailnet: {conn.get('tailscale')}")
     out.append(f"    Fallback: {conn.get('cloudflared')}")
@@ -326,7 +326,7 @@ def render_html(status: dict) -> str:
       <pre class="cmd">Host: {_esc(term.get('host'))}
 Port: {_esc(term.get('port'))}
 Username: &lt;username&gt;
-Auth: SSH key</pre>
+Auth: SSH password or key</pre>
       <pre class="cmd" id="sshcmd">{_esc(conn.get('ssh'))}</pre>
       <button class="copy" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('sshcmd').innerText);this.innerText='Copied ✓';setTimeout(()=>this.innerText='Copy command',1400)">Copy command</button>
       <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
@@ -339,7 +339,7 @@ Auth: SSH key</pre>
       </div>
       <pre class="cmd">{_esc(conn.get('cloudflared'))}</pre>
       <div class="sub" style="margin-top:12px;line-height:1.7">
-        Authentication: SSH public key only (password &amp; root disabled).<br>
+        Authentication: SSH password or public key (root disabled). Panel login can add 2FA.<br>
         Every account is isolated in its own home with forwarding disabled.<br>
         Tools preinstalled: neofetch, git, curl, wget, nano, vim, htop, zip, python3+pip, node+npm.
         No apt/sudo inside — use <span class="mono">pip install --user</span> / <span class="mono">npm --prefix ~/.local</span>.
@@ -352,8 +352,9 @@ Auth: SSH key</pre>
       <h2>Get an account <span class="ar">· طلب حساب</span></h2>
       <div class="sub" style="line-height:1.7;margin-bottom:10px">
         Request an isolated SSH account with your public key. This only sends a
-        request — an admin must approve it before you can log in. SSH key only,
-        no passwords, no root. Generate a key with
+        request — an admin must approve it before you can log in. This signup
+        form is key-only (no root); panel SSH VPS accounts can also use a
+        password. Generate a key with
         <span class="mono" style="color:#a5f3fc">ssh-keygen -t ed25519</span> and paste the
         <span class="mono">.pub</span> line below (never your private key).
       </div>
@@ -520,7 +521,7 @@ function renderStatus(s){
   conn+="<span class='lbl'>1. Termius easy connect (no Tailscale/cloudflared app)</span>"+
     (tsr.funnel?"<span class='tag ok'>funnel configured</span> ":"<span class='tag'>funnel not confirmed</span> ")+
     (tsr.error?"<span class='tag bad'>"+esc(tsr.error)+"</span>":"")+
-    "<pre class='cmd'>Host: "+esc(term.host||tsr.address||"(node pending)")+"\nPort: "+esc(term.port||tsr.funnel_port||443)+"\nUsername: &lt;username&gt;\nAuth: SSH key</pre>"+
+    "<pre class='cmd'>Host: "+esc(term.host||tsr.address||"(node pending)")+"\nPort: "+esc(term.port||tsr.funnel_port||443)+"\nUsername: &lt;username&gt;\nAuth: SSH password or key</pre>"+
     "<pre class='cmd' id='cmd1'>"+esc(connInfo.ssh||("ssh -p 443 user@"+(tsr.address||"")))+"</pre>";
   conn+="<span class='lbl'>2. On your tailnet</span><pre class='cmd'>"+esc(connInfo.tailscale||"")+"</pre>";
   conn+="<span class='lbl'>3. Cloudflare fallback (needs cloudflared on client)</span>"+
@@ -547,7 +548,7 @@ function refreshAdminUsers(){
       body+="<tr><td><b class='mono'>"+esc(u.name)+"</b> "+(isEnv?"<span class='tag'>env</span>":"")+"</td>"+
         "<td class='mono'>"+u.quota_mb+" MB</td>"+
         "<td style='min-width:140px'><span class='mono' style='font-size:12px'>"+fmtBytes(u.used_bytes)+" · "+(u.percent||0)+"%</span><div>"+meterPct(u.percent||0)+"</div></td>"+
-        "<td class='mono' style='font-size:12px'>"+(u.pubkeys||[]).length+" key(s)</td>"+
+        "<td class='mono' style='font-size:12px'>"+(u.pubkeys||[]).length+" key(s)"+(u.password_login?" + password":"")+"</td>"+
         "<td>"+st+"</td>"+
         "<td style='white-space:nowrap'>"+
           (isEnv?"<span class='sub' style='font-size:12px'>edit via Render env</span>":
@@ -592,12 +593,17 @@ function editUser(name){
   $("fEdit").value=u.name;
   $("fName").value=u.name;$("fName").disabled=true;
   $("fKeys").value=(u.pubkeys||[]).join("\n");
+  $("fPw").value="";$("fGenPw").checked=false;$("fDisablePw").checked=false;
+  $("fPwNote").textContent=u.password_login
+    ?"Password login ON — enter a new password to change it, or tick disable."
+    :"Password login OFF (key only) — set a password to enable Termius user+pass.";
   $("fQuota").value=u.quota_mb;
   $("fTitle").textContent="Update user · "+u.name;
   $("fSubmit").value="Save changes";
 }
 function resetForm(){
   $("fEdit").value="";$("fName").disabled=false;$("fKeys").value="";$("fQuota").value="";
+  $("fPw").value="";$("fGenPw").checked=false;$("fDisablePw").checked=false;$("fPwNote").textContent="";
   $("fTitle").textContent="Add user";$("fSubmit").value="Create user";setMsg("");
 }
 function submitUser(){
@@ -605,13 +611,17 @@ function submitUser(){
   var keys=$("fKeys").value.trim();
   var quota=$("fQuota").value.trim();
   var body={name:name};
-  if(keys)body.pubkeys=keys;
+  if(keys||!$("fEdit").value)body.pubkeys=keys;
   if(quota)body.quota_mb=parseInt(quota,10);
-  if($("fEdit").value&&!keys&&!quota){setMsg("nothing to update",false);return;}
+  if($("fPw").value)body.password=$("fPw").value;
+  if($("fGenPw").checked)body.generate_password=true;
+  if($("fDisablePw").checked)body.disable_password=true;
+  if($("fEdit").value&&!keys&&!quota&&!body.password&&!body.generate_password&&!body.disable_password){setMsg("nothing to update",false);return;}
   api("/admin/users","POST",body).then(function(r){
     var d=r.doc||{};
     if(r.status===200&&d.ok){
       toast((d.user)+" saved — sshd restarting (~1s)",true);
+      if(d.generated_password)alert("Generated SSH password for "+d.user+" — save it now, shown once:\n"+d.generated_password);
       resetForm();refreshStatus();refreshAdminUsers();
     }else{
       setMsg("HTTP "+r.status+": "+(d.error||d.message||"unknown error"),false);
@@ -835,6 +845,11 @@ def render_admin(status: dict) -> str:
             <input type="hidden" id="fEdit">
             <div><span class="lbl" style="margin-top:0">Username</span><input id="fName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" title="lowercase letters/digits/_/-" required></div>
             <div><span class="lbl" style="margin-top:0">SSH public keys (one per line)</span><textarea id="fKeys" class="inp" placeholder="ssh-ed25519 AAAA... user@host"></textarea></div>
+            <div><span class="lbl" style="margin-top:0">SSH password (min 12 chars; key and/or password required)</span>
+            <input id="fPw" class="inp" type="password" autocomplete="new-password" placeholder="set / change SSH password">
+            <div class="sub" id="fPwNote" style="margin-top:6px"></div>
+            <label class="sub"><input type="checkbox" id="fGenPw"> Generate password (shown once)</label>
+            <label class="sub" style="margin-left:14px"><input type="checkbox" id="fDisablePw"> Disable password login (key only)</label></div>
             <div style="max-width:180px"><span class="lbl" style="margin-top:0">Quota (MB)</span><input id="fQuota" class="inp" type="number" min="1" max="4096" placeholder="default"></div>
             <div style="display:flex;gap:10px">
               <button type="submit" class="btn pr" id="fSubmit">Create user</button>
@@ -845,7 +860,7 @@ def render_admin(status: dict) -> str:
         <div class="card2">
           <h2>Users</h2>
           <div id="uNote"></div>
-          <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Keys</th><th>Status</th><th>Actions</th></tr></thead>
+          <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Auth</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="uBody"></tbody></table>
           <div class="sub" style="margin-top:10px">Delete keeps the user's data folder. Users from the GATEWAY_USERS env are managed in the Render dashboard, not here.</div>
         </div>

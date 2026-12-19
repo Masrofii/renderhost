@@ -580,6 +580,9 @@ class Panel:
         if server.get("type") == "ssh-vps":
             # Termius :443 first, tailnet :2222, cloudflared fallback last.
             out["connect"] = C.connect_info(server["owner"])
+            entry = C.merged_users_config().get(server["owner"], {})
+            out["password_login"] = bool(entry.get("password_login"))
+            out["has_pubkey"] = bool(entry.get("pubkeys"))
         return out
 
     def list_servers(self, name: str) -> dict:
@@ -622,6 +625,7 @@ class Panel:
                 return 409, {"ok": False, "error": "you already have a server with that name"}
             if self.usage_bytes(name, data) >= plan["quota_mb"] * 1024 * 1024:
                 return 409, {"ok": False, "error": "storage quota full"}
+            generated_pw = None
             server = {"id": secrets.token_hex(6), "owner": name, "name": sname,
                       "type": stype, "template": template if stype == "bot" else None,
                       "command": TEMPLATES[template]["command"] if stype == "bot" else "",
@@ -633,6 +637,7 @@ class Panel:
                 code, obj = self._provision_ssh_locked(name, payload, plan["quota_mb"], data)
                 if code != 200:
                     return code, obj
+                generated_pw = obj.get("generated_password")
                 server["desired"] = "running"
             else:
                 ws = self.workspace(server)
@@ -645,28 +650,77 @@ class Panel:
             data["servers"][server["id"]] = server
             self._save(data)
         self.logger(f"PANEL create server user={name} type={stype} name={sname}")
-        return 201, {"ok": True, "server": self.public_server(server)}
+        out = {"ok": True, "server": self.public_server(server)}
+        if stype == "ssh-vps" and generated_pw:
+            out["generated_password"] = generated_pw  # shown once
+        return 201, out
 
     def _provision_ssh_locked(self, name: str, payload: dict, quota_mb: int,
                               data: dict) -> tuple[int, dict]:
+        """Provision/update the SSH account: public key and/or password.
+        Payload may carry pubkey(s), password, generate_password, or
+        disable_password. Passwords pass straight to the upsert (hashed
+        there); panel.json never stores them."""
         raw_key = payload.get("pubkey") or payload.get("pubkeys") or ""
         if isinstance(raw_key, str) and len(raw_key) > 4096:
             return 400, {"ok": False, "error": "public key too long"}
+        has_key_input = bool(str(raw_key).strip()) if isinstance(raw_key, str) else bool(raw_key)
         keys = C.normalize_pubkeys(raw_key)
-        if not keys or len(keys) > 3:
+        if has_key_input and (not keys or len(keys) > 3):
             return 400, {"ok": False, "error": "a valid SSH public key is required (max 3)"}
-        key_ids = {C._pubkey_id(k) for k in keys}
-        for other, entry in C.merged_users_config().items():
-            if other != name and key_ids & {C._pubkey_id(k) for k in entry.get("pubkeys", [])}:
-                return 409, {"ok": False, "error": "that SSH key is already used by another account"}
-        if name in C.env_user_names():
+        password = payload.get("password")
+        generate = bool(payload.get("generate_password"))
+        disable_pw = bool(payload.get("disable_password"))
+        if password is not None and not isinstance(password, str):
+            return 400, {"ok": False, "error": "password must be a string"}
+        if password:
+            err = C.validate_ssh_password(password, name)
+            if err:
+                return 400, {"ok": False, "error": err}
+        existing = C.merged_users_config().get(name, {})
+        final_has_key = bool(keys) or bool(existing.get("pubkeys"))
+        # Replacing keys with an empty set is not offered here; key removal
+        # happens by deleting the VPS. So existing keys keep counting.
+        final_pw = bool(existing.get("password_login"))
+        if password or generate:
+            final_pw = True
+        if disable_pw:
+            final_pw = False
+        if not final_has_key and not final_pw:
+            return 400, {"ok": False, "error":
+                         "add an SSH public key and/or a password (min 12 characters)"}
+        if keys:
+            key_ids = {C._pubkey_id(k) for k in keys}
+            for other, entry in C.merged_users_config().items():
+                if other != name and key_ids & {C._pubkey_id(k) for k in entry.get("pubkeys", [])}:
+                    return 409, {"ok": False, "error": "that SSH key is already used by another account"}
+        if name in C.env_user_names() and not (password or generate or disable_pw):
             return 409, {"ok": False, "error": "SSH account is env-managed; ask the admin"}
+        if name in C.env_user_names() and keys:
+            return 409, {"ok": False, "error":
+                         "SSH keys are env-managed; password can be set here, keys in Render env"}
         if self.ssh_upsert is None:
             return 503, {"ok": False, "error": "SSH provisioning unavailable"}
-        code, obj = self.ssh_upsert({"name": name, "pubkeys": keys, "quota_mb": quota_mb})
+        upsert_payload: dict = {"name": name}
+        if name not in C.env_user_names():
+            upsert_payload["quota_mb"] = quota_mb
+        if keys:
+            upsert_payload["pubkeys"] = keys
+        elif not existing.get("pubkeys") and name not in C.env_user_names():
+            upsert_payload["pubkeys"] = []
+        if password:
+            upsert_payload["password"] = password
+        if generate:
+            upsert_payload["generate_password"] = True
+        if disable_pw:
+            upsert_payload["disable_password"] = True
+        code, obj = self.ssh_upsert(upsert_payload)
         if code != 200 or not obj.get("ok"):
             return code, {"ok": False, "error": obj.get("error", "SSH provisioning failed")}
-        return 200, {"ok": True}
+        out = {"ok": True, "password_login": bool(obj.get("password_login", final_pw))}
+        if obj.get("generated_password"):
+            out["generated_password"] = obj["generated_password"]
+        return 200, out
 
     def update_ssh_key(self, name: str, server_id: str, payload: dict) -> tuple[int, dict]:
         with self.lock:
@@ -680,7 +734,34 @@ class Panel:
                 return code, obj
             server["quota_mb"] = plan["quota_mb"]
             self._save(data)
-            return 200, {"ok": True, "server": self.public_server(server)}
+            out = {"ok": True, "server": self.public_server(server)}
+            if obj.get("generated_password"):
+                out["generated_password"] = obj["generated_password"]
+            return 200, out
+
+    def update_ssh_password(self, name: str, server_id: str,
+                            payload: dict) -> tuple[int, dict]:
+        """Set / generate / disable the SSH password on an existing VPS."""
+        with self.lock:
+            data = self._load()
+            server = self._owned_server(data, name, server_id)
+            if not server or server.get("type") != "ssh-vps":
+                return 404, {"ok": False, "error": "server not found"}
+            if not (payload.get("password") or payload.get("generate_password")
+                    or payload.get("disable_password")):
+                return 400, {"ok": False, "error":
+                             "provide password, generate_password or disable_password"}
+            plan = self.limits_for(name, data["users"][name])
+            code, obj = self._provision_ssh_locked(name, payload, plan["quota_mb"], data)
+            if code != 200:
+                return code, obj
+            server["quota_mb"] = plan["quota_mb"]
+            self._save(data)
+            out = {"ok": True, "server": self.public_server(server),
+                   "password_login": obj.get("password_login")}
+            if obj.get("generated_password"):
+                out["generated_password"] = obj["generated_password"]
+            return 200, out
 
     def delete_server(self, name: str, server_id: str, admin: bool = False) -> tuple[int, dict]:
         with self.lock:
@@ -1386,8 +1467,16 @@ function renderServers(){
     }else{
       var t=s.connect.termius||{};
       html+="<div class='sub'><b>Termius easy connect</b> — no Tailscale/cloudflared app:</div>"+
-        "<pre>Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+"\nAuth: SSH key\n\n"+
+        "<pre>Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+"\nAuth: "+esc(t.auth||"SSH password or key")+"\n\n"+
         esc(s.connect.ssh)+"\nTailnet: "+esc(s.connect.tailscale)+"\nFallback: "+esc(s.connect.cloudflared)+"</pre>"+
+        "<div class='sub'>Password login: <b>"+(s.password_login?"ON — Termius username + password works":"OFF (key only)")+"</b></div>"+
+        "<label>SSH password (min 12 chars; leave empty to keep current)</label>"+
+        "<input class='inp' type='password' id='pw-"+s.id+"' autocomplete='new-password' placeholder='new SSH password'>"+
+        "<div class='row' style='justify-content:flex-start;margin-top:8px'>"+
+        "<button class='btn pr' onclick=\"saveSshPassword('"+s.id+"')\">Set password</button>"+
+        "<button class='btn' onclick=\"generateSshPassword('"+s.id+"')\">Generate password</button>"+
+        (s.password_login?"<button class='btn danger' onclick=\"disableSshPassword('"+s.id+"')\">Disable password login</button>":"")+
+        "</div><pre class='mono' id='genpw-"+s.id+"' style='display:none'></pre>"+
         "<label>Replace SSH public key</label><textarea class='inp mono' id='key-"+s.id+"' placeholder='ssh-ed25519 AAAA...'></textarea>"+
         "<div class='row' style='justify-content:flex-start;margin-top:8px'>"+
         "<button class='btn' onclick=\"saveKey('"+s.id+"')\">Update key</button>"+
@@ -1476,6 +1565,28 @@ function saveSettings(id){
   api("/panel/api/servers/"+id+"/settings","POST",
       {command:$("cmd-"+id).value.trim(),env:env}).then(function(x){
     msg(x.j.ok?"saved — restart to apply":(x.j.error||"failed"),x.j.ok);refresh();});}
+function showGenerated(id,pw){
+  if(!pw)return;
+  var el=$("genpw-"+id);
+  if(el){el.style.display="block";
+    el.textContent="Generated SSH password — save it now, shown once:\n"+pw;}
+  else alert("Generated SSH password — save it now, shown once:\n"+pw);
+}
+function saveSshPassword(id){
+  var pw=$("pw-"+id).value;
+  if(!pw){msg("enter a password first (min 12 characters)");return;}
+  api("/panel/api/servers/"+id+"/ssh-password","POST",{password:pw}).then(function(x){
+    msg(x.j.ok?"SSH password set — Termius username + password works":(x.j.error||"failed"),x.j.ok);
+    if(x.j.ok)refresh();});}
+function generateSshPassword(id){
+  api("/panel/api/servers/"+id+"/ssh-password","POST",{generate_password:true}).then(function(x){
+    if(x.j.ok){refresh().then(function(){showGenerated(id,x.j.generated_password);});
+      msg("SSH password generated — save it now, shown once",true);}
+    else msg(x.j.error||"failed");});}
+function disableSshPassword(id){
+  if(!confirm("Disable password login? SSH key login keeps working."))return;
+  api("/panel/api/servers/"+id+"/ssh-password","POST",{disable_password:true}).then(function(x){
+    msg(x.j.ok?"password login disabled (key only)":(x.j.error||"failed"),x.j.ok);refresh();});}
 function saveKey(id){api("/panel/api/servers/"+id+"/ssh-key","POST",
   {pubkey:$("key-"+id).value.trim()}).then(function(x){
     msg(x.j.ok?"SSH key updated":(x.j.error||"failed"),x.j.ok);refresh();});}
@@ -1515,7 +1626,15 @@ document.addEventListener("DOMContentLoaded",function(){
   $("createForm").addEventListener("submit",function(e){e.preventDefault();
     var body={name:$("cName").value.trim().toLowerCase(),type:$("cType").value,
               template:$("cTemplate").value,pubkey:$("cKey").value.trim()};
+    if(body.type==="ssh-vps"){
+      if($("cPw").value)body.password=$("cPw").value;
+      if($("cGenPw").checked)body.generate_password=true;
+    }
     api("/panel/api/servers","POST",body).then(function(x){
+      if(x.j.ok&&x.j.generated_password){
+        var out=$("cGenPwOut");out.style.display="block";
+        out.textContent="Generated SSH password — save it now, shown once:\n"+x.j.generated_password;
+      }
       msg(x.j.ok?"server created":(x.j.error||"failed"),x.j.ok);refresh();});});
   $("cType").addEventListener("change",function(){
     $("keyWrap").style.display=$("cType").value==="ssh-vps"?"block":"none";
@@ -1546,8 +1665,16 @@ def render_dashboard() -> str:
   <div id="tplWrap"><label>Template</label><select class="inp" id="cTemplate">
   {''.join(f'<option value="{k}">{_esc(v["label"])}</option>' for k, v in TEMPLATES.items())}
   </select></div>
-  <div id="keyWrap" style="display:none"><label>SSH public key</label>
-  <textarea class="inp mono" id="cKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea></div>
+  <div id="keyWrap" style="display:none">
+  <div class="sub" style="margin-top:10px">SSH login: add a public key, a password, or both (at least one).
+  Password = easy Termius username + password. 2FA protects panel login, not SSH.</div>
+  <label>SSH public key (optional if password set)</label>
+  <textarea class="inp mono" id="cKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea>
+  <label>SSH password (optional if key set, min 12 characters)</label>
+  <input class="inp" type="password" id="cPw" autocomplete="new-password" placeholder="strong SSH password">
+  <label style="text-transform:none;letter-spacing:0"><input type="checkbox" id="cGenPw">
+  Generate a password for me (shown once)</label>
+  <pre class="mono" id="cGenPwOut" style="display:none"></pre></div>
   <div style="margin-top:14px"><button class="btn pr" type="submit">Create server</button></div>
 </form></div>
 <div class="card" id="plansCard"><h2>Plans & upgrade</h2>{plan_rows}<div class="sub" id="payInfo" style="margin-top:8px"></div></div>
