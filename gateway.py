@@ -28,6 +28,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import gwcommon as C
+import gwpanel
 import gwweb
 
 SSH_PORT = 22
@@ -306,6 +307,8 @@ class GatewayRuntime:
         self.http_servers: list = []
         self.http_threads: list[threading.Thread] = []
         self.ssh_config_path = os.path.join(C.ssh_dir(), "sshd_config")
+        self.panel = gwpanel.Panel(ssh_upsert=self.admin_user_upsert,
+                                   ssh_delete=self.admin_user_delete, logger=self.log)
         self.health: dict = {
             "ok": False,
             "updated_at": C.iso_time(),
@@ -1159,6 +1162,10 @@ class GatewayRuntime:
                         pass
             for name in list(self.log_handles):
                 self._close_log_handle_locked(name)
+        try:
+            self.panel.shutdown()
+        except Exception:
+            pass
         self.log("gateway stopped")
 
 
@@ -1216,6 +1223,21 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def _admin_unauthorized(self, code: int) -> None:
         self._json(code, {"error": "forbidden" if code == 403 else "not found"})
 
+    def _panel_token(self) -> str:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "gw_panel_session":
+                return v
+        return ""
+
+    def _panel_user(self) -> str | None:
+        return self.server.runtime.panel.user_for_token(self._panel_token())
+
+    def _html(self, page: str) -> None:
+        self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
+                   extra={"Content-Security-Policy":
+                          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; img-src data:"})
+
     def do_GET(self):
         runtime: GatewayRuntime = self.server.runtime
         path = urllib.parse.urlsplit(self.path).path
@@ -1232,6 +1254,42 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
                            extra={"Content-Security-Policy":
                                   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; img-src data:"})
+                return
+            if path in ("/login", "/register", "/panel", "/panel/"):
+                if path.startswith("/panel"):
+                    self._html(gwpanel.render_dashboard())
+                else:
+                    self._html(gwpanel.render_auth_page(path.strip("/")))
+                return
+            if path == "/panel/api/me":
+                name = self._panel_user()
+                if not name:
+                    self._json(401, {"ok": False, "error": "login required"})
+                    return
+                self._json(200, runtime.panel.list_servers(name))
+                return
+            m = __import__("re").match(r"^/panel/api/servers/([a-f0-9]+)/(log|files|files/read)$", path)
+            if m:
+                name = self._panel_user()
+                if not name:
+                    self._json(401, {"ok": False, "error": "login required"})
+                    return
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if m.group(2) == "log":
+                    code, obj = runtime.panel.console_log(name, m.group(1))
+                elif m.group(2) == "files":
+                    code, obj = runtime.panel.files_list(name, m.group(1), (qs.get("path") or [""])[0])
+                else:
+                    code, obj = runtime.panel.files_read(name, m.group(1), (qs.get("path") or [""])[0])
+                self._json(code, obj)
+                return
+            if path in ("/admin/panel/users", "/admin/panel/servers"):
+                code = self._admin_auth()
+                if code:
+                    self._admin_unauthorized(code)
+                    return
+                self._json(200, runtime.panel.admin_users() if path.endswith("users")
+                           else runtime.panel.admin_servers())
                 return
             if path == "/motd":
                 text = gwweb.render_motd(runtime.build_status(), color=False, user=None)
@@ -1327,6 +1385,84 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return
                 status_code, obj = runtime.signup_request(payload)
                 self._json(status_code, obj)
+                return
+            if parsed.path.startswith("/panel/api/"):
+                if self.headers.get("X-Panel-Request") != "1":
+                    self._json(403, {"ok": False, "error": "missing panel request header"})
+                    return
+                payload = self._read_payload(2 * 1024 * 1024)
+                if payload is None:
+                    return
+                ip = self.client_address[0] if self.client_address else ""
+                panel = runtime.panel
+                if parsed.path in ("/panel/api/register", "/panel/api/login"):
+                    fn = panel.register if parsed.path.endswith("register") else panel.login
+                    code, obj, token = fn(payload, ip=ip)
+                    extra = {}
+                    if token:
+                        extra["Set-Cookie"] = (f"gw_panel_session={token}; Path=/; HttpOnly; "
+                                               f"SameSite=Lax; Max-Age={gwpanel.SESSION_TTL}")
+                    self._send(code, json.dumps(obj).encode(), "application/json", extra=extra)
+                    return
+                if parsed.path == "/panel/api/logout":
+                    panel.logout(self._panel_token())
+                    self._send(200, b'{"ok": true}', "application/json",
+                               extra={"Set-Cookie": "gw_panel_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"})
+                    return
+                name = self._panel_user()
+                if not name:
+                    self._json(401, {"ok": False, "error": "login required"})
+                    return
+                if parsed.path == "/panel/api/servers":
+                    code, obj = panel.create_server(name, payload)
+                    self._json(code, obj)
+                    return
+                m = __import__("re").match(
+                    r"^/panel/api/servers/([a-f0-9]+)/(start|stop|restart|delete|settings|ssh-key|files/write|files/upload|files/delete)$",
+                    parsed.path)
+                if not m:
+                    self._json(404, {"ok": False, "error": "not found"})
+                    return
+                sid, action = m.group(1), m.group(2)
+                if action in ("start", "stop", "restart"):
+                    code, obj = panel.power(name, sid, action)
+                elif action == "delete":
+                    code, obj = panel.delete_server(name, sid)
+                elif action == "settings":
+                    code, obj = panel.update_settings(name, sid, payload)
+                elif action == "ssh-key":
+                    code, obj = panel.update_ssh_key(name, sid, payload)
+                elif action == "files/write":
+                    code, obj = panel.files_write(name, sid, payload)
+                elif action == "files/upload":
+                    code, obj = panel.files_write(name, sid, payload, upload=True)
+                else:
+                    code, obj = panel.files_delete(name, sid, payload)
+                self._json(code, obj)
+                return
+            if parsed.path.startswith("/admin/panel/"):
+                code = self._admin_auth()
+                if code:
+                    self._admin_unauthorized(code)
+                    return
+                payload = self._read_payload(65536)
+                if payload is None:
+                    return
+                panel = runtime.panel
+                if parsed.path == "/admin/panel/users/plan":
+                    code, obj = panel.admin_set_plan(payload)
+                elif parsed.path == "/admin/panel/users/suspend":
+                    code, obj = panel.admin_suspend(payload)
+                else:
+                    m = __import__("re").match(r"^/admin/panel/servers/([a-f0-9]+)/(stop|delete)$", parsed.path)
+                    if not m:
+                        self._json(404, {"ok": False, "error": "not found"})
+                        return
+                    if m.group(2) == "stop":
+                        code, obj = panel.power("", m.group(1), "stop", admin=True)
+                    else:
+                        code, obj = panel.delete_server("", m.group(1), admin=True)
+                self._json(code, obj)
                 return
             if parsed.path not in ("/admin/repair", "/admin/users",
                                    "/admin/signup-requests/approve",
@@ -1460,6 +1596,7 @@ def main() -> int:
     except Exception as exc:
         runtime.log(f"network info error: {exc}")
     runtime.start_http_servers()
+    runtime.panel.start_watchdog()
     runtime.ensure_component("sshd", initial=True)
     if runtime.tunnel_configured:
         runtime.ensure_component("cloudflared", initial=True)

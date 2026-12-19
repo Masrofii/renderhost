@@ -10,6 +10,7 @@ import sys
 import time
 
 import gwcommon as C
+import gwpanel
 
 CSS = """
 :root{--bg:#070b14;--panel:#0e1626;--panel2:#121d33;--line:#1e2d4a;--txt:#e6edf7;
@@ -292,6 +293,7 @@ def render_html(status: dict) -> str:
     {status_pill}
   </header>
 
+  {gwpanel.render_landing_section()}
   <div class="grid">
     <div class="card">
       <h2>Static address &amp; IPv6 <span class="ar">· العنوان الثابت وعنوان IPv6</span></h2>
@@ -516,6 +518,7 @@ function renderStatus(s){
 }
 function refreshAdminUsers(){
   loadSignupRequests();
+  loadPanelAdmin();
   if(!token()){
     $("uNote").innerHTML="<div class='user'><span class='tag bad'>admin token required</span> <span class='sub'>Enter the gateway admin token (GATEWAY_ADMIN_TOKEN) in the sidebar to manage users.</span></div>";
     $("uBody").innerHTML="";return;
@@ -656,6 +659,54 @@ function renderProcTable(){
 function saveToken(){localStorage.setItem(TKEY,$("tokIn").value.trim());toast("token saved",true);refreshAdminUsers();}
 function clearToken(){localStorage.removeItem(TKEY);$("tokIn").value="";toast("token cleared",true);refreshAdminUsers();}
 function refreshStatus(){return fetch("/api/status").then(function(r){return r.json();}).then(function(s){window._status=s;renderStatus(s);});}
+function loadPanelAdmin(){
+  if(!token()){$("pBody").innerHTML="<tr><td colspan='6' class='sub'>admin token required</td></tr>";
+    $("psBody").innerHTML="";return;}
+  api("/admin/panel/users").then(function(r){
+    if(r.status!==200){$("pBody").innerHTML="<tr><td colspan='6' class='sub'>HTTP "+r.status+"</td></tr>";return;}
+    var body="";
+    (r.doc.users||[]).forEach(function(u){
+      body+="<tr><td><b class='mono'>"+esc(u.username)+"</b></td><td>"+esc(u.plan_label)+
+        (u.plan_expires?"<div class='sub'>expires "+new Date(u.plan_expires*1000).toLocaleDateString()+"</div>":"")+"</td>"+
+        "<td class='mono'>"+u.servers_used+"/"+u.limits.servers+" servers</td>"+
+        "<td class='mono'>"+fmtBytes(u.usage_bytes)+" / "+u.limits.quota_mb+" MB</td>"+
+        "<td>"+(u.suspended?"<span class='tag bad'>suspended</span>":"<span class='tag ok'>active</span>")+"</td>"+
+        "<td style='white-space:nowrap'><select class='inp' style='width:auto;display:inline-block' id='plan-"+esc(u.username)+"'>"+
+        ["free","starter","premium","plus"].map(function(pl){
+          return "<option value='"+pl+"'"+(u.stored_plan===pl?" selected":"")+">"+pl+"</option>";}).join("")+
+        "</select> <button class='btn pr' onclick='setPanelPlan(\""+esc(u.username)+"\")'>Set plan</button> "+
+        "<button class='btn "+(u.suspended?"":"dng")+"' onclick='suspendPanelUser(\""+esc(u.username)+"\","+(u.suspended?"false":"true")+")'>"+
+        (u.suspended?"Unsuspend":"Suspend")+"</button></td></tr>";
+    });
+    $("pBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no panel users yet</td></tr>";
+  });
+  api("/admin/panel/servers").then(function(r){
+    if(r.status!==200)return;
+    var body="";
+    (r.doc.servers||[]).forEach(function(sv){
+      body+="<tr><td><b>"+esc(sv.name)+"</b><div class='sub mono'>"+esc(sv.owner)+"</div></td>"+
+        "<td>"+esc(sv.type)+(sv.template?" · "+esc(sv.template):"")+"</td><td>"+esc(sv.status)+"</td>"+
+        "<td style='white-space:nowrap'>"+(sv.type==="bot"?"<button class='btn' onclick='panelServerAction(\""+sv.id+"\",\"stop\")'>Stop</button> ":"")+
+        "<button class='btn dng' onclick='panelServerAction(\""+sv.id+"\",\"delete\")'>Delete</button></td></tr>";
+    });
+    $("psBody").innerHTML=body||"<tr><td colspan='4' class='sub'>no panel servers</td></tr>";
+  });
+}
+function setPanelPlan(name){
+  var plan=$("plan-"+name).value;
+  api("/admin/panel/users/plan","POST",{username:name,plan:plan,days:30}).then(function(r){
+    toast(r.doc.ok?name+" -> "+plan+" (30 days)":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
+}
+function suspendPanelUser(name,suspended){
+  if(!confirm((suspended?"Suspend":"Unsuspend")+" panel user '"+name+"'?"))return;
+  api("/admin/panel/users/suspend","POST",{username:name,suspended:suspended}).then(function(r){
+    toast(r.doc.ok?name+(suspended?" suspended":" unsuspended"):(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
+}
+function panelServerAction(id,action){
+  if(action==="delete"&&!confirm("Delete this panel server?"))return;
+  api("/admin/panel/servers/"+id+"/"+action,"POST",{}).then(function(r){
+    toast(r.doc.ok?action+" ok":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
+}
 function init(){
   $("tokIn").value=token();
   document.querySelectorAll(".nav a").forEach(function(a){a.addEventListener("click",function(){showView(a.dataset.view);});});
@@ -770,6 +821,17 @@ def render_admin(status: dict) -> str:
           <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Keys</th><th>Requested</th><th>Actions</th></tr></thead>
           <tbody id="sBody"></tbody></table>
           <div class="sub" style="margin-top:10px">Public “Get an account” requests land here. Approve creates the isolated account with the requested key/quota; reject discards the request.</div>
+        </div>
+        <div class="card2">
+          <h2>Panel users (VPS + bot hosting)</h2>
+          <table class="t"><thead><tr><th>User</th><th>Plan</th><th>Servers</th><th>Storage</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="pBody"></tbody></table>
+          <div class="sub" style="margin-top:10px">Set plan activates a paid plan for 30 days (manual payment). Suspend blocks login, stops bot servers and revokes sessions.</div>
+        </div>
+        <div class="card2">
+          <h2>Panel servers</h2>
+          <table class="t"><thead><tr><th>Server</th><th>Type</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="psBody"></tbody></table>
         </div>
       </section>
 

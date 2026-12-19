@@ -369,6 +369,125 @@ def main() -> int:
           "Pending signup requests" in gwweb.render_admin(status)
           and "/admin/signup-requests" in gwweb.render_admin(status))
 
+    # ---- panel: accounts, plans, servers, files, admin ----
+    import gwpanel as P
+    ssh_calls = []
+    def _panel_upsert(payload):
+        ssh_calls.append(payload)
+        return 200, {"ok": True, "user": payload["name"]}
+    def _panel_delete(name):
+        ssh_calls.append({"delete": name})
+        return 200, {"ok": True, "user": name, "home_kept": True}
+    panel = P.Panel(ssh_upsert=_panel_upsert, ssh_delete=_panel_delete)
+    code, obj, tok = panel.register({"username": "alice", "password": "hunter2pass"}, ip="1.2.3.4")
+    check("panel: register + session", code == 201 and obj["ok"] and tok
+          and panel.user_for_token(tok) == "alice", f"{code} {obj}")
+    check("panel: duplicate register -> 409",
+          panel.register({"username": "alice", "password": "hunter2pass"})[0] == 409)
+    check("panel: reserved/short password rejected",
+          panel.register({"username": "root", "password": "hunter2pass"})[0] == 400
+          and panel.register({"username": "bob", "password": "short"})[0] == 400)
+    check("panel: password hashed, session hashed",
+          "hunter2pass" not in open(P.panel_path()).read()
+          and tok not in open(P.panel_path()).read()
+          and oct(os.stat(P.panel_path()).st_mode)[-3:] == "600")
+    check("panel: wrong password -> 401",
+          panel.login({"username": "alice", "password": "wrongpass"})[0] == 401)
+    code, obj, tok2 = panel.login({"username": "alice", "password": "hunter2pass"})
+    check("panel: login works", code == 200 and panel.user_for_token(tok2) == "alice")
+    panel.logout(tok2)
+    check("panel: logout revokes session", panel.user_for_token(tok2) is None)
+    # bot server lifecycle
+    code, obj = panel.create_server("alice", {"name": "mybot", "type": "bot", "template": "python"})
+    bot = obj.get("server", {})
+    check("panel: create bot server", code == 201 and bot.get("status") == "stopped"
+          and os.path.isfile(os.path.join(panel.workspace(bot), "main.py")), f"{code} {obj}")
+    check("panel: free plan server limit",
+          panel.create_server("alice", {"name": "second", "type": "bot", "template": "bash"})[0] == 409)
+    code, obj = panel.power("alice", bot["id"], "start")
+    time.sleep(0.6)
+    code2, log = panel.console_log("alice", bot["id"])
+    check("panel: bot starts + console log", code == 200
+          and obj["server"]["status"] == "running"
+          and any("bot online" in ln for ln in log["lines"]), f"{obj} {log}")
+    check("panel: ownership enforced",
+          panel.power("mallory", bot["id"], "stop")[0] == 404
+          and panel.files_list("mallory", bot["id"])[0] == 404)
+    code, obj = panel.power("alice", bot["id"], "stop")
+    check("panel: bot stops", code == 200 and obj["server"]["status"] == "stopped")
+    # env masking + settings
+    code, obj = panel.update_settings("alice", bot["id"],
+                                      {"env": {"BOT_TOKEN": "supersecretvalue"}})
+    check("panel: env stored but masked", code == 200
+          and obj["server"]["env_keys"] == ["BOT_TOKEN"]
+          and "supersecretvalue" not in json.dumps(obj))
+    check("panel: bad env name rejected",
+          panel.update_settings("alice", bot["id"], {"env": {"BAD-NAME": "x"}})[0] == 400)
+    # files + traversal
+    check("panel: file write/read",
+          panel.files_write("alice", bot["id"], {"path": "notes.txt", "content": "hi"})[0] == 200
+          and panel.files_read("alice", bot["id"], "notes.txt")[1]["content"] == "hi")
+    check("panel: path traversal blocked",
+          panel.files_read("alice", bot["id"], "../panel.json")[0] == 404
+          and panel.files_write("alice", bot["id"],
+                                {"path": "../../evil.txt", "content": "x"})[0] == 400
+          and panel.files_delete("alice", bot["id"], {"path": "../"})[0] == 400)
+    check("panel: upload size cap",
+          panel.files_write("alice", bot["id"],
+                            {"path": "big.bin", "content_b64": _b64.b64encode(b"x" * (P.MAX_FILE_BYTES + 1)).decode()},
+                            upload=True)[0] == 413)
+    # ssh-vps provisioning (needs a plan slot: upgrade first via admin)
+    code, obj = panel.admin_set_plan({"username": "alice", "plan": "premium", "days": 30})
+    check("panel: admin sets plan", code == 200 and obj["user"]["plan"] == "premium"
+          and obj["user"]["limits"]["servers"] == 5)
+    pkey = _mkkey(b"\x09")
+    code, obj = panel.create_server("alice", {"name": "vps1", "type": "ssh-vps", "pubkey": pkey})
+    vps = obj.get("server", {})
+    check("panel: ssh-vps created via upsert with plan quota", code == 201
+          and vps.get("status") == "active"
+          and ssh_calls and ssh_calls[-1]["quota_mb"] == 1024
+          and "ssh -p 2222 alice@" in vps["connect"]["tailscale"]
+          and "cloudflared" in vps["connect"]["cloudflared"], f"{code} {obj}")
+    check("panel: ssh-vps invalid key rejected",
+          panel.update_ssh_key("alice", vps["id"], {"pubkey": "garbage"})[0] == 400)
+    # expired plan falls back to free limits without deleting servers
+    panel.admin_set_plan({"username": "alice", "plan": "premium", "expires": time.time() - 10})
+    pub = panel.public_user("alice")
+    check("panel: expired plan -> free limits, servers kept",
+          pub["plan"] == "free" and pub["servers_used"] == 2)
+    check("panel: expired plan blocks new servers",
+          panel.create_server("alice", {"name": "third", "type": "bot", "template": "bash"})[0] == 409)
+    # suspend blocks login + sessions
+    panel.admin_suspend({"username": "alice", "suspended": True})
+    check("panel: suspended cannot login / session revoked",
+          panel.login({"username": "alice", "password": "hunter2pass"})[0] == 403
+          and panel.user_for_token(tok) is None)
+    panel.admin_suspend({"username": "alice", "suspended": False})
+    check("panel: unsuspend restores login",
+          panel.login({"username": "alice", "password": "hunter2pass"})[0] == 200)
+    # admin server stop/delete + user delete semantics
+    check("panel: admin deletes bot server",
+          panel.delete_server("", bot["id"], admin=True)[0] == 200
+          and not os.path.isdir(panel.workspace(bot)))
+    code, obj = panel.delete_server("alice", vps["id"])
+    check("panel: ssh-vps delete keeps home note",
+          code == 200 and "kept" in obj["note"] and {"delete": "alice"} in ssh_calls)
+    # rendering
+    landing = P.render_landing_section()
+    for needle in ("Plans", "Free", "Starter", "Premium", "Plus", "/register", "SSH VPS"):
+        check(f"panel landing contains {needle!r}", needle in landing)
+    dash = P.render_dashboard()
+    for needle in ("Create server", "My servers", "Console", "Files", "X-Panel-Request"):
+        check(f"panel dashboard contains {needle!r}", needle in dash)
+    check("panel: home page has landing + pricing",
+          "Your SSH VPS + bot servers" in gwweb.render_html(status)
+          and "Choose Premium" in gwweb.render_html(status))
+    check("panel: admin page has panel users/servers",
+          "Panel users" in gwweb.render_admin(status)
+          and "/admin/panel/users" in gwweb.render_admin(status))
+    panel.shutdown()
+
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 
