@@ -198,10 +198,20 @@ def sync_linux_users(users: dict, runtime: "GatewayRuntime") -> None:
                     "export HISTFILESIZE=2000\n"
                     "alias ll='ls -alF'\nalias la='ls -A'\nalias l='ls -CF'\n"
                     "alias gw-status='gw-motd'\n"
+                    "alias neofetch='neofetch --ascii_distro debian_small'\n"
                     "[ -f \"$HOME/.bash_aliases\" ] && . \"$HOME/.bash_aliases\"\n"
                 )
             os.chown(bashrc, uid, gid)
             os.chmod(bashrc, 0o644)
+        else:
+            try:
+                with open(bashrc, encoding="utf-8") as f:
+                    _rc = f.read()
+                if "debian_small" not in _rc:
+                    with open(bashrc, "a", encoding="utf-8") as f:
+                        f.write("alias neofetch='neofetch --ascii_distro debian_small'\n")
+            except OSError:
+                pass
         runtime.log(f"user ready: {name} (uid={uid}, home={home}, quota={entry['quota_mb']}MB, "
                     f"keys={len(key_lines)}, password_login={bool(entry.get('password_login'))})")
 
