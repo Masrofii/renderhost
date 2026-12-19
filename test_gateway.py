@@ -490,6 +490,110 @@ def main() -> int:
     check("panel: admin page has panel users/servers",
           "Panel users" in gwweb.render_admin(status)
           and "/admin/panel/users" in gwweb.render_admin(status))
+
+    # ---- panel 2FA: TOTP enrollment, login step, recovery, reset ----
+    rfc_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # b"12345678901234567890"
+    check("2fa: RFC6238 vector t=59",
+          P.totp_code(rfc_secret, at=59, digits=8) == "94287082"
+          and P.totp_code(rfc_secret, at=59) == "287082"
+          and P.verify_totp(rfc_secret, "287082", at=59) == 1
+          and P.verify_totp(rfc_secret, "287082", at=59, last_counter=1) is None)
+    code, obj, ctok = panel.register({"username": "carol", "password": "carolpass99"})
+    check("2fa: me starts disabled, no secret fields",
+          code == 201 and panel.public_user("carol")["twofa_enabled"] is False)
+    code, setup = panel.twofa_setup("carol", {})
+    secret = setup.get("secret", "")
+    check("2fa: setup returns secret + otpauth URI once",
+          code == 200 and len(secret) >= 26
+          and setup["otpauth_uri"].startswith("otpauth://totp/")
+          and "issuer=SSH+Gateway+Panel" in setup["otpauth_uri"]
+          and "qr_data_uri" in setup, f"{code} {setup}")
+    check("2fa: enable rejects wrong code",
+          panel.twofa_enable("carol", {"code": "000000"})[0] in (401,)
+          or P.totp_code(secret) == "000000")
+    enable_code = P.totp_code(secret)
+    code, enabled = panel.twofa_enable("carol", {"code": enable_code})
+    recovery = enabled.get("recovery_codes") or []
+    check("2fa: enable with generated code + 8 recovery codes",
+          code == 200 and enabled["twofa_enabled"] is True and len(recovery) == 8,
+          f"{code} {enabled}")
+    me_json = json.dumps(panel.list_servers("carol"))
+    panel_raw = open(P.panel_path()).read()
+    check("2fa: me hides secret/recovery, recovery hashed at rest",
+          panel.public_user("carol")["twofa_enabled"] is True
+          and secret not in me_json and recovery[0] not in me_json
+          and recovery[0] not in panel_raw
+          and oct(os.stat(P.panel_path()).st_mode)[-3:] == "600")
+    # login is blocked at the password step: pending token, no session
+    code, obj, tok = panel.login({"username": "carol", "password": "carolpass99"})
+    pending = obj.get("pending_token", "")
+    check("2fa: login needs code, no session issued",
+          code == 200 and obj.get("need_2fa") is True and pending and tok is None
+          and pending not in open(P.panel_path()).read(), f"{code} {obj}")
+    check("2fa: replay of enrollment code rejected",
+          panel.login_2fa({"pending_token": pending, "code": enable_code})[0] == 401)
+    counter = int(time.time() // 30)
+    next_code = P.hotp_code(secret, counter + 1)
+    code, obj, tok = panel.login_2fa({"pending_token": pending, "code": next_code})
+    check("2fa: login with authenticator code",
+          code == 200 and obj["ok"] and panel.user_for_token(tok) == "carol")
+    code, obj, _ = panel.login({"username": "carol", "password": "carolpass99"})
+    check("2fa: code replay on next login rejected",
+          panel.login_2fa({"pending_token": obj["pending_token"],
+                           "code": next_code})[0] == 401)
+    # recovery code works once
+    code, obj, tok = panel.login_2fa({"pending_token": obj["pending_token"],
+                                      "code": recovery[0]})
+    check("2fa: recovery code logs in",
+          code == 200 and panel.user_for_token(tok) == "carol")
+    code, obj, _ = panel.login({"username": "carol", "password": "carolpass99"})
+    check("2fa: recovery code cannot be reused",
+          panel.login_2fa({"pending_token": obj["pending_token"],
+                           "code": recovery[0]})[0] == 401)
+    code, obj, tok = panel.login_2fa({"pending_token": obj["pending_token"],
+                                      "code": recovery[1]})
+    check("2fa: second recovery code works", code == 200)
+    # pending token dies after 5 wrong codes
+    valid = {P.hotp_code(secret, int(time.time() // 30) + d) for d in (-1, 0, 1, 2)}
+    wrong = next(c for c in ("000000", "111111", "222222", "333333") if c not in valid)
+    code, obj, _ = panel.login({"username": "carol", "password": "carolpass99"})
+    pending = obj["pending_token"]
+    results = [panel.login_2fa({"pending_token": pending, "code": wrong})[0]
+               for _ in range(5)]
+    check("2fa: pending token invalidated after 5 wrong codes",
+          results[-1] == 429
+          and panel.login_2fa({"pending_token": pending, "code": recovery[3]})[0] == 401,
+          str(results))
+    # disable requires password + code, revokes sessions
+    check("2fa: disable requires password and code",
+          panel.twofa_disable("carol", {"password": "wrongpass",
+                                        "code": recovery[2]})[0] == 401
+          and panel.twofa_disable("carol", {"password": "carolpass99",
+                                            "code": wrong})[0] == 401
+          and panel.public_user("carol")["twofa_enabled"] is True)
+    code, obj = panel.twofa_disable("carol", {"password": "carolpass99",
+                                              "code": recovery[2]})
+    check("2fa: disable works, sessions revoked, password-only login back",
+          code == 200 and panel.public_user("carol")["twofa_enabled"] is False
+          and panel.user_for_token(tok) is None
+          and panel.login({"username": "carol", "password": "carolpass99"})[0] == 200)
+    # admin reset for lockouts
+    code, setup = panel.twofa_setup("carol", {})
+    panel.twofa_enable("carol", {"code": P.totp_code(setup["secret"])})
+    code, obj, tok = panel.login({"username": "carol", "password": "carolpass99"})
+    check("2fa: re-enabled login needs code again", obj.get("need_2fa") is True)
+    code, obj = panel.admin_reset_2fa({"username": "carol"})
+    check("2fa: admin reset clears 2FA + pending",
+          code == 200 and panel.public_user("carol")["twofa_enabled"] is False
+          and panel.login({"username": "carol", "password": "carolpass99"})[0] == 200
+          and panel.admin_reset_2fa({"username": "ghost"})[0] == 404)
+    check("2fa: login/dashboard/admin UI present",
+          "twofaForm" in P.render_auth_page("login")
+          and "/panel/api/login/2fa" in P.render_auth_page("login")
+          and "Two-factor authentication" in P.render_dashboard()
+          and "/panel/api/2fa/setup" in P.render_dashboard()
+          and "reset-2fa" in gwweb.render_admin(status)
+          and "Reset 2FA" in gwweb.render_admin(status))
     panel.shutdown()
 
     # ---- easy Termius connect: env unification, funnel, tools ----

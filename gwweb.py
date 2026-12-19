@@ -686,13 +686,16 @@ function loadPanelAdmin(){
         (u.plan_expires?"<div class='sub'>expires "+new Date(u.plan_expires*1000).toLocaleDateString()+"</div>":"")+"</td>"+
         "<td class='mono'>"+u.servers_used+"/"+u.limits.servers+" servers</td>"+
         "<td class='mono'>"+fmtBytes(u.usage_bytes)+" / "+u.limits.quota_mb+" MB</td>"+
-        "<td>"+(u.suspended?"<span class='tag bad'>suspended</span>":"<span class='tag ok'>active</span>")+"</td>"+
+        "<td>"+(u.suspended?"<span class='tag bad'>suspended</span>":"<span class='tag ok'>active</span>")+
+        (u.twofa_enabled?" <span class='tag ok'>2FA</span>":"")+"</td>"+
         "<td style='white-space:nowrap'><select class='inp' style='width:auto;display:inline-block' id='plan-"+esc(u.username)+"'>"+
         ["free","starter","premium","plus"].map(function(pl){
           return "<option value='"+pl+"'"+(u.stored_plan===pl?" selected":"")+">"+pl+"</option>";}).join("")+
         "</select> <button class='btn pr' onclick='setPanelPlan(\""+esc(u.username)+"\")'>Set plan</button> "+
         "<button class='btn "+(u.suspended?"":"dng")+"' onclick='suspendPanelUser(\""+esc(u.username)+"\","+(u.suspended?"false":"true")+")'>"+
-        (u.suspended?"Unsuspend":"Suspend")+"</button></td></tr>";
+        (u.suspended?"Unsuspend":"Suspend")+"</button> "+
+        (u.twofa_enabled?"<button class='btn dng' onclick='resetPanel2fa(\""+esc(u.username)+"\")'>Reset 2FA</button>":"")+
+        "</td></tr>";
     });
     $("pBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no panel users yet</td></tr>";
   });
@@ -717,6 +720,11 @@ function suspendPanelUser(name,suspended){
   if(!confirm((suspended?"Suspend":"Unsuspend")+" panel user '"+name+"'?"))return;
   api("/admin/panel/users/suspend","POST",{username:name,suspended:suspended}).then(function(r){
     toast(r.doc.ok?name+(suspended?" suspended":" unsuspended"):(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
+}
+function resetPanel2fa(name){
+  if(!confirm("Reset 2FA for '"+name+"'? Their authenticator + recovery codes are cleared and sessions revoked."))return;
+  api("/admin/panel/users/reset-2fa","POST",{username:name}).then(function(r){
+    toast(r.doc.ok?name+" 2FA reset":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
 }
 function panelServerAction(id,action){
   if(action==="delete"&&!confirm("Delete this panel server?"))return;
@@ -842,7 +850,7 @@ def render_admin(status: dict) -> str:
           <h2>Panel users (VPS + bot hosting)</h2>
           <table class="t"><thead><tr><th>User</th><th>Plan</th><th>Servers</th><th>Storage</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="pBody"></tbody></table>
-          <div class="sub" style="margin-top:10px">Set plan activates a paid plan for 30 days (manual payment). Suspend blocks login, stops bot servers and revokes sessions.</div>
+          <div class="sub" style="margin-top:10px">Set plan activates a paid plan for 30 days (manual payment). Suspend blocks login, stops bot servers and revokes sessions. Reset 2FA clears a locked-out user's authenticator + recovery codes and revokes sessions.</div>
         </div>
         <div class="card2">
           <h2>Panel servers</h2>

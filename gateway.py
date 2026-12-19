@@ -1442,8 +1442,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return
                 ip = self.client_address[0] if self.client_address else ""
                 panel = runtime.panel
-                if parsed.path in ("/panel/api/register", "/panel/api/login"):
-                    fn = panel.register if parsed.path.endswith("register") else panel.login
+                if parsed.path in ("/panel/api/register", "/panel/api/login",
+                                   "/panel/api/login/2fa"):
+                    fn = (panel.register if parsed.path.endswith("register")
+                          else panel.login_2fa if parsed.path.endswith("/2fa")
+                          else panel.login)
                     code, obj, token = fn(payload, ip=ip)
                     extra = {}
                     if token:
@@ -1463,6 +1466,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if parsed.path == "/panel/api/servers":
                     code, obj = panel.create_server(name, payload)
                     self._json(code, obj)
+                    return
+                if parsed.path in ("/panel/api/2fa/setup", "/panel/api/2fa/enable",
+                                   "/panel/api/2fa/disable"):
+                    fn = {"setup": panel.twofa_setup, "enable": panel.twofa_enable,
+                          "disable": panel.twofa_disable}[parsed.path.rsplit("/", 1)[1]]
+                    code, obj = fn(name, payload)
+                    extra = {}
+                    if parsed.path.endswith("/disable") and obj.get("ok"):
+                        # sessions were revoked server-side; drop the cookie too
+                        extra["Set-Cookie"] = ("gw_panel_session=; Path=/; HttpOnly; "
+                                               "SameSite=Lax; Max-Age=0")
+                    self._send(code, json.dumps(obj).encode(),
+                               "application/json", extra=extra)
                     return
                 m = __import__("re").match(
                     r"^/panel/api/servers/([a-f0-9]+)/(start|stop|restart|delete|settings|ssh-key|files/write|files/upload|files/delete)$",
@@ -1500,6 +1516,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     code, obj = panel.admin_set_plan(payload)
                 elif parsed.path == "/admin/panel/users/suspend":
                     code, obj = panel.admin_suspend(payload)
+                elif parsed.path == "/admin/panel/users/reset-2fa":
+                    code, obj = panel.admin_reset_2fa(payload)
                 else:
                     m = __import__("re").match(r"^/admin/panel/servers/([a-f0-9]+)/(stop|delete)$", parsed.path)
                     if not m:

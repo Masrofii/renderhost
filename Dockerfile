@@ -37,6 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-server \
         python3 \
         python3-pip \
+        python3-qrcode \
         nodejs \
         npm \
         neofetch \

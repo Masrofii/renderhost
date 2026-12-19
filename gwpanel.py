@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import html
+import io
 import os
 import pwd
 import re
@@ -21,10 +22,12 @@ import secrets
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 import gwcommon as C
 
@@ -59,6 +62,9 @@ TEMPLATES = {
                          "README.md": "# Static site\nEdit index.html. Served on 127.0.0.1:8000 inside the gateway.\n"}},
 }
 SESSION_TTL = 7 * 86400
+TWOFA_PENDING_TTL = 300          # 5 minutes to enter the authenticator code
+TWOFA_MAX_ATTEMPTS = 5           # wrong codes before the pending token dies
+TWOFA_RECOVERY_CODES = 8
 MAX_FILE_BYTES = 1024 * 1024
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -102,6 +108,110 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+# ---------------------------------------------------------- TOTP 2FA (RFC 6238)
+def panel_name() -> str:
+    return os.environ.get("PANEL_NAME", "").strip() or "SSH Gateway Panel"
+
+
+def _b32_decode(secret: str) -> bytes:
+    s = re.sub(r"[^A-Z2-7]", "", str(secret or "").upper())
+    return base64.b32decode(s + "=" * (-len(s) % 8))
+
+
+def totp_secret() -> str:
+    """Fresh 160-bit secret, base32 without padding (authenticator-friendly)."""
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def hotp_code(secret: str, counter: int, digits: int = 6) -> str:
+    digest = hmac.new(_b32_decode(secret), struct.pack(">Q", counter),
+                      hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(value % (10 ** digits)).zfill(digits)
+
+
+def totp_code(secret: str, at: float | None = None, digits: int = 6) -> str:
+    return hotp_code(secret, int((time.time() if at is None else at) // 30), digits)
+
+
+def verify_totp(secret: str, code: str, at: float | None = None,
+                last_counter: int | None = None) -> int | None:
+    """Return the matched counter (window +-1 step) or None. A counter at or
+    below last_counter is a replay and is rejected."""
+    given = re.sub(r"\s+", "", str(code or ""))
+    if not re.fullmatch(r"\d{6}", given) or not secret:
+        return None
+    counter = int((time.time() if at is None else at) // 30)
+    matched = None
+    for cand in (counter - 1, counter, counter + 1):
+        if cand < 0:
+            continue
+        if hmac.compare_digest(hotp_code(secret, cand), given):
+            matched = cand
+    if matched is None or (last_counter is not None and matched <= last_counter):
+        return None
+    return matched
+
+
+def otpauth_uri(username: str, secret: str) -> str:
+    issuer = panel_name()
+    label = urllib.parse.quote(f"{issuer}:{username}", safe="")
+    query = urllib.parse.urlencode(
+        {"secret": secret, "issuer": issuer, "algorithm": "SHA1",
+         "digits": 6, "period": 30})
+    return f"otpauth://totp/{label}?{query}"
+
+
+def qr_data_uri(text: str) -> str | None:
+    """Locally rendered QR (SVG data URI) or None if qrcode isn't installed.
+    The secret never leaves this machine: no external QR service."""
+    try:
+        import qrcode
+        import qrcode.image.svg
+    except ImportError:
+        return None
+    try:
+        img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage)
+        buf = io.BytesIO()
+        img.save(buf)
+        return ("data:image/svg+xml;base64,"
+                + base64.b64encode(buf.getvalue()).decode())
+    except Exception:
+        return None
+
+
+_RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _recovery_normalize(code: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(code or "").upper())
+
+
+def _recovery_hash(code: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.sha256(salt + _recovery_normalize(code).encode()).digest()
+    return base64.b64encode(salt).decode() + "$" + base64.b64encode(digest).decode()
+
+
+def _recovery_matches(code: str, stored: str) -> bool:
+    try:
+        salt = base64.b64decode(str(stored).split("$", 1)[0])
+    except Exception:
+        return False
+    return hmac.compare_digest(_recovery_hash(code, salt), str(stored))
+
+
+def _new_recovery_codes() -> tuple[list[str], list[str]]:
+    plain, hashed = [], []
+    for _ in range(TWOFA_RECOVERY_CODES):
+        raw = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(12))
+        code = "-".join((raw[:4], raw[4:8], raw[8:]))
+        plain.append(code)
+        hashed.append(_recovery_hash(code))
+    return plain, hashed
+
+
 def effective_plan(user: dict, now: float | None = None) -> str:
     plan = str(user.get("plan") or "free")
     if plan not in PLANS or plan == "free":
@@ -134,7 +244,8 @@ class Panel:
         if not isinstance(raw, dict):
             raw = {}
         return {"users": raw.get("users") or {}, "servers": raw.get("servers") or {},
-                "sessions": raw.get("sessions") or {}}
+                "sessions": raw.get("sessions") or {},
+                "pending_2fa": raw.get("pending_2fa") or {}}
 
     def _save(self, data: dict) -> None:
         os.makedirs(C.config_dir(), exist_ok=True)
@@ -182,6 +293,146 @@ class Panel:
         data["sessions"][_token_hash(token)] = {"user": name, "expires": now + SESSION_TTL}
         return token
 
+    # -------------------------------------------------------------- 2FA
+    @staticmethod
+    def _twofa(user: dict) -> dict:
+        tf = user.get("twofa")
+        return tf if isinstance(tf, dict) else {}
+
+    def _clear_twofa_locked(self, data: dict, name: str) -> None:
+        user = data["users"].get(name)
+        if user is not None:
+            user.pop("twofa", None)
+        data["pending_2fa"] = {h: p for h, p in data["pending_2fa"].items()
+                               if p.get("user") != name}
+
+    def _verify_second_factor_locked(self, user: dict, code: str) -> bool:
+        """TOTP (with replay protection) or a one-time recovery code.
+        Mutates last_counter / consumes the recovery code on success;
+        caller saves."""
+        tf = self._twofa(user)
+        if not tf.get("enabled"):
+            return False
+        counter = verify_totp(tf.get("secret", ""), code,
+                              last_counter=tf.get("last_counter"))
+        if counter is not None:
+            tf["last_counter"] = counter
+            return True
+        recovery = tf.get("recovery") or []
+        for idx, stored in enumerate(recovery):
+            if _recovery_matches(code, stored):
+                del recovery[idx]
+                tf["recovery"] = recovery
+                return True
+        return False
+
+    def twofa_setup(self, name: str, payload: dict) -> tuple[int, dict]:
+        with self.lock:
+            data = self._load()
+            user = data["users"].get(name)
+            if not user:
+                return 404, {"ok": False, "error": "user not found"}
+            tf = self._twofa(user)
+            if tf.get("enabled"):
+                # Replacing a live 2FA needs password + current code, so a
+                # hijacked session alone cannot swap the authenticator.
+                if not verify_password(str(payload.get("password") or ""),
+                                       user.get("pw", "")):
+                    return 401, {"ok": False, "error": "password required to replace 2FA"}
+                if not self._verify_second_factor_locked(
+                        user, str(payload.get("code") or "")):
+                    return 401, {"ok": False, "error": "valid 2FA code required to replace 2FA"}
+            secret = totp_secret()
+            tf = dict(tf)
+            tf["pending_secret"] = secret
+            user["twofa"] = tf
+            self._save(data)
+        uri = otpauth_uri(name, secret)
+        self.logger(f"PANEL 2fa setup started user={name}")
+        return 200, {"ok": True, "secret": secret, "otpauth_uri": uri,
+                     "qr_data_uri": qr_data_uri(uri),
+                     "issuer": panel_name(), "account": name}
+
+    def twofa_enable(self, name: str, payload: dict) -> tuple[int, dict]:
+        code = str(payload.get("code") or "")
+        with self.lock:
+            data = self._load()
+            user = data["users"].get(name)
+            if not user:
+                return 404, {"ok": False, "error": "user not found"}
+            tf = self._twofa(user)
+            pending = tf.get("pending_secret") or ""
+            if not pending:
+                return 400, {"ok": False, "error": "start 2FA setup first"}
+            counter = verify_totp(pending, code)
+            if counter is None:
+                return 401, {"ok": False, "error": "wrong authenticator code"}
+            plain, hashed = _new_recovery_codes()
+            user["twofa"] = {"enabled": True, "secret": pending,
+                             "last_counter": counter, "recovery": hashed,
+                             "enabled_at": C.iso_time()}
+            self._save(data)
+        self.logger(f"PANEL 2fa enabled user={name}")
+        return 200, {"ok": True, "twofa_enabled": True,
+                     "recovery_codes": plain}
+
+    def twofa_disable(self, name: str, payload: dict) -> tuple[int, dict]:
+        with self.lock:
+            data = self._load()
+            user = data["users"].get(name)
+            if not user:
+                return 404, {"ok": False, "error": "user not found"}
+            if not self._twofa(user).get("enabled"):
+                return 400, {"ok": False, "error": "2FA is not enabled"}
+            if not verify_password(str(payload.get("password") or ""),
+                                   user.get("pw", "")):
+                return 401, {"ok": False, "error": "wrong password"}
+            if not self._verify_second_factor_locked(
+                    user, str(payload.get("code") or "")):
+                return 401, {"ok": False, "error": "wrong authenticator or recovery code"}
+            self._clear_twofa_locked(data, name)
+            # Invalidate every session: log in again with password only.
+            data["sessions"] = {h: s for h, s in data["sessions"].items()
+                                if s.get("user") != name}
+            self._save(data)
+        self.logger(f"PANEL 2fa disabled user={name}")
+        return 200, {"ok": True, "twofa_enabled": False}
+
+    def login_2fa(self, payload: dict, ip: str = "") -> tuple[int, dict, str | None]:
+        pending_token = str(payload.get("pending_token") or "")
+        code = str(payload.get("code") or "")
+        if not pending_token:
+            return 401, {"ok": False, "error": "login session expired, start again"}, None
+        with self.lock:
+            data = self._load()
+            now = time.time()
+            data["pending_2fa"] = {h: p for h, p in data["pending_2fa"].items()
+                                   if float(p.get("expires", 0)) > now}
+            entry = data["pending_2fa"].get(_token_hash(pending_token))
+            if not entry:
+                self._save(data)
+                return 401, {"ok": False, "error": "login session expired, start again"}, None
+            name = entry.get("user")
+            user = data["users"].get(name)
+            if not user or user.get("suspended") \
+                    or not self._twofa(user).get("enabled"):
+                data["pending_2fa"].pop(_token_hash(pending_token), None)
+                self._save(data)
+                return 401, {"ok": False, "error": "login session expired, start again"}, None
+            if not self._verify_second_factor_locked(user, code):
+                entry["attempts"] = int(entry.get("attempts", 0)) + 1
+                if entry["attempts"] >= TWOFA_MAX_ATTEMPTS:
+                    data["pending_2fa"].pop(_token_hash(pending_token), None)
+                    self._save(data)
+                    return 429, {"ok": False,
+                                 "error": "too many wrong codes, start login again"}, None
+                self._save(data)
+                return 401, {"ok": False, "error": "wrong authenticator or recovery code"}, None
+            data["pending_2fa"].pop(_token_hash(pending_token), None)
+            token = self._new_session_locked(data, name)
+            self._save(data)
+        return 200, {"ok": True, "user": name}, token
+
     def login(self, payload: dict, ip: str = "") -> tuple[int, dict, str | None]:
         name = str(payload.get("username") or payload.get("name") or "").strip().lower()
         password = str(payload.get("password") or "")
@@ -196,6 +447,20 @@ class Panel:
                 return 401, {"ok": False, "error": "wrong username or password"}, None
             if user.get("suspended"):
                 return 403, {"ok": False, "error": "account suspended, contact the admin"}, None
+            if self._twofa(user).get("enabled"):
+                # Password ok, but no session yet: short-lived pending token
+                # (stored hashed) for the authenticator step.
+                pending_token = secrets.token_urlsafe(32)
+                now = time.time()
+                data["pending_2fa"] = {
+                    h: p for h, p in data["pending_2fa"].items()
+                    if float(p.get("expires", 0)) > now and p.get("user") != name}
+                data["pending_2fa"][_token_hash(pending_token)] = {
+                    "user": name, "expires": now + TWOFA_PENDING_TTL,
+                    "attempts": 0}
+                self._save(data)
+                return 200, {"ok": False, "need_2fa": True,
+                             "pending_token": pending_token}, None
             token = self._new_session_locked(data, name)
             self._save(data)
         return 200, {"ok": True, "user": name}, token
@@ -245,6 +510,7 @@ class Panel:
                 "stored_plan": user.get("plan", "free"),
                 "plan_expires": user.get("plan_expires"),
                 "suspended": bool(user.get("suspended")),
+                "twofa_enabled": bool(self._twofa(user).get("enabled")),
                 "limits": PLANS[plan],
                 "servers_used": len(self._user_servers(data, name)),
                 "usage_bytes": self.usage_bytes(name, data),
@@ -813,11 +1079,28 @@ class Panel:
             if suspended:
                 data["sessions"] = {h: s for h, s in data["sessions"].items()
                                     if s.get("user") != name}
+                data["pending_2fa"] = {h: p for h, p in data["pending_2fa"].items()
+                                       if p.get("user") != name}
                 for server in self._user_servers(data, name):
                     if server.get("type") == "bot" and server["id"] in self.procs:
                         self._stop_locked(server, save=False)
             self._save(data)
         self.logger(f"PANEL admin suspend user={name} suspended={suspended}")
+        return 200, {"ok": True, "user": self.public_user(name)}
+
+    def admin_reset_2fa(self, payload: dict) -> tuple[int, dict]:
+        """Lockout recovery: clear 2FA + recovery codes + pending logins and
+        revoke the user's sessions."""
+        name = str(payload.get("username") or payload.get("name") or "").strip().lower()
+        with self.lock:
+            data = self._load()
+            if name not in data["users"]:
+                return 404, {"ok": False, "error": "user not found"}
+            self._clear_twofa_locked(data, name)
+            data["sessions"] = {h: s for h, s in data["sessions"].items()
+                                if s.get("user") != name}
+            self._save(data)
+        self.logger(f"PANEL admin reset 2fa user={name}")
         return 200, {"ok": True, "user": self.public_user(name)}
 
 
@@ -905,16 +1188,45 @@ def render_auth_page(mode: str) -> str:
     <div style="margin-top:16px"><button class="btn pr" type="submit" style="width:100%">{title}</button></div>
     <div id="msg" class="msg"></div>
   </form>
+  <form id="twofaForm" style="display:none">
+    <label>Authenticator code</label>
+    <input class="inp" id="twofaCode" inputmode="numeric" autocomplete="one-time-code"
+           placeholder="123456 or recovery code">
+    <div class="sub" style="margin-top:8px">Enter the 6-digit code from your authenticator
+    app, or one of your recovery codes.</div>
+    <div style="margin-top:16px"><button class="btn pr" type="submit" style="width:100%">Verify & login</button></div>
+    <div id="msg2" class="msg"></div>
+  </form>
   <div class="sub" style="margin-top:14px">{other} · <a href="/">Home</a></div>
 </div>
 <script>
+var pendingToken=null;
+function postJson(url,body){{
+  return fetch(url,{{method:'POST',headers:{{'Content-Type':'application/json','X-Panel-Request':'1'}},
+    body:JSON.stringify(body)}})
+  .then(function(r){{return r.json().catch(function(){{return{{}};}}).then(function(j){{return{{s:r.status,j:j}};}});}});
+}}
 document.getElementById('authForm').addEventListener('submit',function(e){{
   e.preventDefault();
   var msg=document.getElementById('msg');
-  fetch('{endpoint}',{{method:'POST',headers:{{'Content-Type':'application/json','X-Panel-Request':'1'}},
-    body:JSON.stringify({{username:document.getElementById('username').value.trim().toLowerCase(),
-                          password:document.getElementById('password').value}})}})
-  .then(function(r){{return r.json().catch(function(){{return{{}};}}).then(function(j){{return{{s:r.status,j:j}};}});}})
+  postJson('{endpoint}',{{username:document.getElementById('username').value.trim().toLowerCase(),
+                          password:document.getElementById('password').value}})
+  .then(function(x){{
+    if(x.j.ok) location.href='/panel';
+    else if(x.j.need_2fa && x.j.pending_token){{
+      pendingToken=x.j.pending_token;
+      document.getElementById('authForm').style.display='none';
+      document.getElementById('twofaForm').style.display='block';
+      document.getElementById('twofaCode').focus();
+    }}
+    else {{msg.className='msg err';msg.textContent='✗ '+(x.j.error||('HTTP '+x.s));}} }})
+  .catch(function(){{msg.className='msg err';msg.textContent='✗ network error';}});
+}});
+document.getElementById('twofaForm').addEventListener('submit',function(e){{
+  e.preventDefault();
+  var msg=document.getElementById('msg2');
+  postJson('/panel/api/login/2fa',{{pending_token:pendingToken,
+    code:document.getElementById('twofaCode').value.trim()}})
   .then(function(x){{ if(x.j.ok) location.href='/panel';
     else {{msg.className='msg err';msg.textContent='✗ '+(x.j.error||('HTTP '+x.s));}} }})
   .catch(function(){{msg.className='msg err';msg.textContent='✗ network error';}});
@@ -946,6 +1258,7 @@ function refresh(){
       (ME.plan_expires?" · plan expires "+new Date(ME.plan_expires*1000).toLocaleDateString():"");
     $("payInfo").textContent=ME.payment_info?("Upgrade: "+ME.payment_info+" — admin activates manually after payment.")
       :"Paid plans are activated manually by the admin after payment.";
+    render2fa();
     renderServers();
   });
 }
@@ -981,6 +1294,50 @@ function renderServers(){
     html+="</div>";
   });
   $("servers").innerHTML=html||"<div class='card sub'>No servers yet — create your first one above.</div>";
+}
+function render2fa(){
+  if(!ME)return;
+  var on=!!ME.twofa_enabled;
+  $("twofaStatus").innerHTML=on
+    ?"<span class='tag ok'>2FA enabled</span> Login needs password + authenticator code."
+    :"<span class='tag bad'>2FA off</span> Protect your account with an authenticator app (Google Authenticator, Authy, 1Password…).";
+  $("twofaSetupBtn").textContent=on?"Replace authenticator":"Set up 2FA";
+  $("twofaDisableWrap").style.display=on?"block":"none";
+}
+function setup2fa(){
+  var body={};
+  if(ME&&ME.twofa_enabled){
+    body.password=$("twofaPw").value;body.code=$("twofaCode").value.trim();
+    if(!body.password||!body.code){msg("enter password + current code below first, then Replace");return;}
+  }
+  api("/panel/api/2fa/setup","POST",body).then(function(x){
+    if(!x.j.ok){msg(x.j.error||"setup failed");return;}
+    $("twofaSetup").style.display="block";
+    $("twofaQr").innerHTML=x.j.qr_data_uri
+      ?"<img alt='2FA QR code' style='background:#fff;padding:8px;border-radius:10px;width:200px;height:200px' src='"+x.j.qr_data_uri+"'>"
+      :"<div class='sub'>QR unavailable — add the secret manually in your authenticator app.</div>";
+    $("twofaSecret").textContent=x.j.secret;
+    $("twofaUri").textContent=x.j.otpauth_uri;
+    msg("scan the QR, then enter the 6-digit code to enable",true);
+  });
+}
+function enable2fa(){
+  api("/panel/api/2fa/enable","POST",{code:$("twofaEnableCode").value.trim()}).then(function(x){
+    if(!x.j.ok){msg(x.j.error||"enable failed");return;}
+    $("twofaSetup").style.display="none";
+    $("twofaRecovery").style.display="block";
+    $("twofaRecoveryCodes").textContent=(x.j.recovery_codes||[]).join("\n");
+    msg("2FA enabled — save your recovery codes now, they are shown once",true);
+    refresh();
+  });
+}
+function disable2fa(){
+  if(!confirm("Disable 2FA? You will be logged out everywhere."))return;
+  api("/panel/api/2fa/disable","POST",
+      {password:$("twofaPw").value,code:$("twofaCode").value.trim()}).then(function(x){
+    if(x.j.ok){location.href="/login";}
+    else msg(x.j.error||"disable failed");
+  });
 }
 function power(id,action){api("/panel/api/servers/"+id+"/"+action,"POST",{}).then(function(x){
   msg(x.j.ok?action+" ok":(x.j.error||"failed"),x.j.ok);refresh();if(CURRENT===id)loadLog();});}
@@ -1068,6 +1425,32 @@ def render_dashboard() -> str:
   <div style="margin-top:14px"><button class="btn pr" type="submit">Create server</button></div>
 </form></div>
 <div class="card"><h2>Plans & upgrade</h2>{plan_rows}<div class="sub" id="payInfo" style="margin-top:8px"></div></div>
+<div class="card"><h2>Security · Two-factor authentication (2FA)</h2>
+<div class="sub" id="twofaStatus">loading…</div>
+<div style="margin-top:12px"><button class="btn pr" id="twofaSetupBtn" onclick="setup2fa()">Set up 2FA</button></div>
+<div id="twofaSetup" style="display:none;margin-top:14px">
+  <div id="twofaQr"></div>
+  <label>Secret (manual entry, shown once)</label>
+  <pre id="twofaSecret" class="mono"></pre>
+  <label>otpauth URI</label>
+  <pre id="twofaUri" class="mono" style="word-break:break-all;white-space:pre-wrap"></pre>
+  <label>Code from your authenticator app</label>
+  <input class="inp" id="twofaEnableCode" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+  <div style="margin-top:10px"><button class="btn pr" onclick="enable2fa()">Enable 2FA</button></div>
+</div>
+<div id="twofaRecovery" style="display:none;margin-top:14px">
+  <div class="sub"><b>Recovery codes — save them now, shown once.</b>
+  Each code works one time if you lose your authenticator.</div>
+  <pre id="twofaRecoveryCodes" class="mono"></pre>
+</div>
+<div id="twofaDisableWrap" style="display:none;margin-top:14px">
+  <label>Password</label>
+  <input class="inp" id="twofaPw" type="password" autocomplete="current-password">
+  <label>Authenticator or recovery code</label>
+  <input class="inp" id="twofaCode" autocomplete="one-time-code" placeholder="123456">
+  <div style="margin-top:10px"><button class="btn danger" onclick="disable2fa()">Disable 2FA</button></div>
+  <div class="sub">Disabling logs you out everywhere. Replacing the authenticator also needs the password + current code above.</div>
+</div></div>
 <h2 style="margin-top:20px">My servers</h2>
 <div id="servers"></div>
 <div class="card" id="consoleCard" style="display:none"><h2>Console</h2>

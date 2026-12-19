@@ -49,6 +49,22 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   CSRF header required on panel POSTs). Bot processes run in their own
   process group with file-size/CPU/nofile rlimits, as the customer's isolated
   Linux user when one exists, otherwise as the container user.
+- **Panel 2FA (authenticator TOTP)**: in the dashboard under
+  **Security · Two-factor authentication**, click **Set up 2FA**, scan the
+  QR code (rendered locally with `python3-qrcode`; the secret never goes to
+  an external QR service) or type the secret into any authenticator app
+  (Google Authenticator, Authy, 1Password…), then enter the 6-digit code to
+  enable. You get **8 one-time recovery codes, shown once** (stored hashed) —
+  save them. Login then is username + password, then the authenticator (or a
+  recovery) code; codes are RFC 6238 (30 s, 6 digits, ±1 step window) with
+  replay protection, and the pending login token dies after 5 minutes or 5
+  wrong codes. Disabling (or replacing) 2FA needs password + a valid code
+  and revokes all sessions. Locked out? Admin clicks **Reset 2FA** next to
+  the user in `/admin`. The TOTP secret lives in `config/panel.json` (0600,
+  like the other panel secrets) and is never returned by `/panel/api/me`
+  (only `twofa_enabled`), logged, or shown again after setup. Set
+  `PANEL_NAME` to change the issuer name shown in the authenticator app
+  (default `SSH Gateway Panel`).
 - **Easy Termius connect (no client apps)**: `tailscale`/`tailscaled` are
   baked into the image (official `tailscale/tailscale` stage) and supervised
   by `gateway.py` in userspace mode, state persisted in
@@ -91,6 +107,7 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `GATEWAY_USERS` | yes | JSON: `{"admin":{"pubkeys":["ssh-ed25519 AAAA..."],"quota_mb":128}}` |
 | `GATEWAY_ADMIN_TOKEN` | optional | Enables the admin API + `/admin` actions: `GET/POST/DELETE /admin/users`, `GET /admin/logs`, `POST /admin/repair` (`X-Admin-Token` header, `component=sshd|cloudflared|tailscale`), `GET /admin/diagnostics`, panel admin `GET /admin/panel/users|servers`, `POST /admin/panel/users/plan|suspend`, `POST /admin/panel/servers/<id>/stop|delete` |
 | `PANEL_PAYMENT_INFO` | optional | Payment instructions shown on pricing/dashboard (e.g. crypto address + contact). Paid plans stay manual: customer pays, admin sets the plan in `/admin` |
+| `PANEL_NAME` | optional | Issuer name for panel 2FA authenticator entries (default `SSH Gateway Panel`) |
 | `TS_AUTH_KEY` | optional | Tailscale auth key for tailscaled (Funnel :443 + tailnet serve :2222). Preferred name; set this one on Render. Use a reusable key |
 | `TAILSCALE_AUTHKEY` | optional | Legacy alias for the same key — either name works, `TS_AUTH_KEY` wins if both set |
 | `TAILSCALE_HOSTNAME` | no | Node hostname (default `ssh-commandor`) |
@@ -112,9 +129,13 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 - Pages: `/` landing + pricing + live status, `/register`, `/login`, `/panel` dashboard, `/admin` admin manager
 - Panel API (session cookie + `X-Panel-Request: 1` header on POSTs):
   `POST /panel/api/register|login|logout`, `GET /panel/api/me`,
+  `POST /panel/api/login/2fa` (authenticator/recovery code after password),
+  `POST /panel/api/2fa/setup|enable|disable`,
   `POST /panel/api/servers`, `POST /panel/api/servers/<id>/start|stop|restart|delete|settings|ssh-key`,
   `GET /panel/api/servers/<id>/log|files|files/read`,
-  `POST /panel/api/servers/<id>/files/write|upload|delete`
+  `POST /panel/api/servers/<id>/files/write|upload|delete`;
+  admin: `POST /admin/panel/users/plan|suspend|reset-2fa`,
+  `POST /admin/panel/servers/<id>/stop|delete`
 - Existing routes unchanged: `/health`, `/api/status`, `POST /signup`,
   `/admin/users`, `/admin/signup-requests`, `/admin/logs`, `/admin/repair`
 - `gwshell.py` — login shell wrapper, RLIMIT setup, restricted cleanup shell
