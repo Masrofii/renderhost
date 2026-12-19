@@ -307,7 +307,37 @@ def hash_ssh_password(password: str) -> str:
     return hashed
 
 
+def env_password_hashes() -> dict:
+    """Seed hashes from GATEWAY_PASSWORD_HASHES_JSON (dedicated-VPS child
+    instances: the main panel provisions the child with the customer's
+    sha512crypt hash only, never plaintext)."""
+    raw = os.environ.get("GATEWAY_PASSWORD_HASHES_JSON", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {n: h for n, h in parsed.items()
+            if valid_username(n) and valid_password_hash(h)}
+
+
 def read_password_hashes() -> dict:
+    if not os.path.isfile(password_hashes_path()):
+        # First boot of a dedicated-VPS child: materialize the env seed
+        # into the 0600 store once. After that the file is authoritative,
+        # so changing/disabling the password on the child sticks and the
+        # seed never resurrects a disabled password.
+        seed = env_password_hashes()
+        if seed:
+            try:
+                write_password_hashes(seed)
+            except OSError:
+                pass
+            return seed
+        return {}
     raw = read_json(password_hashes_path(), {})
     if not isinstance(raw, dict):
         return {}

@@ -1084,6 +1084,228 @@ def main() -> int:
     finally:
         G2.sync_linux_users, G2.write_sshd_config = _orig_sync, _orig_cfg
 
+    # ---- dedicated VPS provisioning (fake Render API, no real calls) ----
+    import gwrender as R
+    check("vps: catalog defaults + sell prices",
+          R.catalog()["starter"]["price_usd"] == 10
+          and R.catalog()["standard"]["ram_mb"] == 2048
+          and R.catalog()["pro_plus"]["price_usd"] == 190
+          and "render_cost_usd" not in R.public_catalog()["starter"])
+    os.environ["VPS_CATALOG_JSON"] = json.dumps(
+        {"starter": {"price_usd": 8}, "bogus": {"price_usd": 1},
+         "pro": {"price_usd": "x"}})
+    check("vps: catalog env price override, junk ignored",
+          R.catalog()["starter"]["price_usd"] == 8
+          and R.catalog()["pro"]["price_usd"] == 95
+          and "bogus" not in R.catalog())
+    os.environ.pop("VPS_CATALOG_JSON", None)
+    check("vps: auto-provision default on, env off works",
+          R.auto_provision() is True)
+    os.environ["VPS_AUTO_PROVISION"] = "0"
+    check("vps: VPS_AUTO_PROVISION=0", R.auto_provision() is False)
+    os.environ.pop("VPS_AUTO_PROVISION", None)
+
+    # child seed: hash env materializes once, file wins after change/disable
+    seed_hash = C.hash_ssh_password("SeedPassw0rd!9")
+    os.environ["GATEWAY_PASSWORD_HASHES_JSON"] = json.dumps(
+        {"seeduser": seed_hash, "bad": "plaintext", "root": seed_hash})
+    check("vps: env hash seed parsed, junk rejected",
+          C.env_password_hashes() == {"seeduser": seed_hash})
+    _hash_file = C.password_hashes_path()
+    _saved_hashes = open(_hash_file).read() if os.path.isfile(_hash_file) else None
+    os.remove(_hash_file)
+    check("vps: seed materializes into hash store on first boot",
+          C.read_password_hashes().get("seeduser") == seed_hash
+          and os.path.isfile(_hash_file))
+    C.write_password_hashes({})
+    check("vps: disabled password not resurrected by seed",
+          "seeduser" not in C.read_password_hashes())
+    os.environ.pop("GATEWAY_PASSWORD_HASHES_JSON", None)
+    if _saved_hashes is not None:
+        with open(_hash_file, "w") as _fh:
+            _fh.write(_saved_hashes)
+
+    # registration off (child instance)
+    os.environ["PANEL_REGISTRATION"] = "off"
+    reg_panel = P.Panel()
+    check("vps: registration off -> 403 + UI hidden",
+          reg_panel.register({"username": "newkid", "password": "password99"})[0] == 403
+          and "Registration disabled" in P.render_auth_page("register")
+          and "authForm" not in P.render_auth_page("register")
+          and "Registration disabled" in P.render_landing_section())
+    os.environ.pop("PANEL_REGISTRATION", None)
+    check("vps: registration back on", P.registration_enabled() is True)
+
+    class _FakeRender:
+        """Records calls; answers like the Render API. No network."""
+        def __init__(self, fail_create=False):
+            self.calls = []
+            self.fail_create = fail_create
+        def __call__(self, method, url, headers, body, timeout):
+            payload = json.loads(body) if body else None
+            self.calls.append({"method": method, "url": url,
+                               "headers": headers, "payload": payload})
+            if url.endswith("/api/status"):  # child instance status
+                return 200, json.dumps({"relay": {"public_ssh": {
+                    "host": "abc123.a.free.pinggy.link", "port": 45678,
+                    "provider": "pinggy"}}}).encode()
+            if method == "POST" and url.endswith("/v1/services"):
+                if self.fail_create:
+                    return 402, b'{"message":"payment required rnd_secretkey123"}'
+                return 201, json.dumps({
+                    "id": "srv-test123",
+                    "serviceDetails": {"url": "https://vps-buyer1-abc.onrender.com"}}).encode()
+            if method == "GET" and "/deploys" in url:
+                return 200, json.dumps([{"deploy": {"status": "live"}}]).encode()
+            if method == "GET" and "/v1/services/" in url:
+                return 200, json.dumps({"id": "srv-test123", "suspended": False,
+                    "serviceDetails": {"url": "https://vps-buyer1-abc.onrender.com"}}).encode()
+            return 200, b"{}"
+
+    fake = _FakeRender()
+    os.environ["RENDER_API_KEY"] = "rnd_testkey_never_log_me"
+    os.environ["RENDER_OWNER_ID"] = "tea-testowner"
+    os.environ.pop("VPS_AUTO_PROVISION", None)
+    vps_panel = P.Panel(render_client=R.RenderClient(transport=fake),
+                        child_transport=fake)
+    vps_panel.register({"username": "buyer1", "password": "buyerpass99"})
+    code, obj = vps_panel.buy_vps("buyer1", {
+        "plan": "starter", "disk_gb": 10, "password": "Str0ng!Passw0rd"})
+    order = obj.get("order", {})
+    create_calls = [c for c in fake.calls if c["method"] == "POST"
+                    and c["url"].endswith("/v1/services")]
+    payload = create_calls[0]["payload"] if create_calls else {}
+    env_map = {e["key"]: e["value"] for e in payload.get("envVars", [])}
+    check("vps: buy auto-provisions dedicated Render service",
+          code == 201 and order.get("status") == "provisioning"
+          and order.get("render_service_id") == "srv-test123"
+          and order.get("price_usd") == 10 and order.get("disk_gb") == 10,
+          f"{code} {obj}")
+    check("vps: payload specs (plan/disk/region/health/repo/branch)",
+          payload.get("type") == "web_service"
+          and payload.get("ownerId") == "tea-testowner"
+          and payload.get("repo") == "https://github.com/Masrofii/renderhost"
+          and payload.get("branch") == "ssh-gateway"
+          and payload["serviceDetails"]["plan"] == "starter"
+          and payload["serviceDetails"]["runtime"] == "docker"
+          and payload["serviceDetails"]["region"] == "frankfurt"
+          and payload["serviceDetails"]["healthCheckPath"] == "/health"
+          and payload["serviceDetails"]["disk"] == {
+              "name": "data", "mountPath": "/data", "sizeGB": 10},
+          json.dumps(payload)[:400])
+    gw_users = json.loads(env_map.get("GATEWAY_USERS", "{}"))
+    seed = json.loads(env_map.get("GATEWAY_PASSWORD_HASHES_JSON", "{}"))
+    check("vps: child env = customer only, hash only, locked down",
+          list(gw_users) == ["buyer1"]
+          and gw_users["buyer1"]["quota_mb"] == 10240
+          and gw_users["buyer1"]["password_login"] is True
+          and C.valid_password_hash(seed.get("buyer1", ""))
+          and "Str0ng" not in json.dumps(payload)
+          and env_map.get("PANEL_REGISTRATION") == "off"
+          and env_map.get("PINGGY_ENABLED") == "1"
+          and env_map.get("VPS_SINGLE_USER") == "buyer1"
+          and "siteowner" in env_map.get("PANEL_OWNER_USERNAMES", ""))
+    check("vps: no API key / tunnel token passed to child",
+          "RENDER_API_KEY" not in env_map and "TUNNEL_TOKEN" not in env_map
+          and "rnd_testkey_never_log_me" not in json.dumps(payload)
+          and "rnd_testkey_never_log_me" not in json.dumps(obj)
+          and "password_hash" not in json.dumps(obj)
+          and seed["buyer1"] not in json.dumps(obj))
+    check("vps: second buy blocked for customer (max 1)",
+          vps_panel.buy_vps("buyer1", {"plan": "pro", "disk_gb": 5,
+                                       "generate_password": True})[0] == 409)
+    check("vps: invalid plan/disk/auth rejected",
+          vps_panel.buy_vps("buyer1", {"plan": "titan", "disk_gb": 5,
+                                       "generate_password": True})[0] == 400
+          and vps_panel.buy_vps("buyer1", {"plan": "pro", "disk_gb": 7,
+                                           "generate_password": True})[0] == 400
+          and vps_panel.buy_vps("buyer1", {"plan": "pro", "disk_gb": 5})[0] == 400)
+    code, obj = vps_panel.refresh_vps_order("buyer1", order["id"])
+    check("vps: refresh -> live with child Termius endpoint",
+          code == 200 and obj["order"]["status"] == "live"
+          and obj["order"]["termius"]["host"] == "abc123.a.free.pinggy.link"
+          and obj["order"]["termius"]["port"] == 45678
+          and obj["order"]["termius"]["username"] == "buyer1", f"{obj}")
+    check("vps: other customer cannot refresh order",
+          vps_panel.refresh_vps_order("alice", order["id"])[0] == 404)
+    admin_orders = vps_panel.admin_vps_orders()
+    check("vps: admin view shows Render cost + auto warning, customer doesn't",
+          admin_orders["orders"][0]["render_cost_usd"] == 7
+          and "Auto-provision is ON" in admin_orders["warning"]
+          and "render_cost_usd" not in order)
+    code, obj = vps_panel.admin_vps_action(order["id"], "suspend", {})
+    check("vps: admin suspend calls Render + status",
+          code == 200 and obj["order"]["status"] == "suspended"
+          and any(c["url"].endswith("/suspend") for c in fake.calls))
+    code, obj = vps_panel.admin_vps_action(order["id"], "resume", {})
+    check("vps: admin resume calls Render",
+          code == 200 and any(c["url"].endswith("/resume") for c in fake.calls))
+    check("vps: delete needs confirm",
+          vps_panel.admin_vps_action(order["id"], "delete", {})[0] == 400)
+    code, obj = vps_panel.admin_vps_action(order["id"], "delete",
+                                           {"confirm": True})
+    check("vps: admin delete calls Render DELETE + status deleted",
+          code == 200 and obj["order"]["status"] == "deleted"
+          and any(c["method"] == "DELETE" for c in fake.calls))
+
+    # pending_payment when auto off, then owner approve provisions
+    os.environ["VPS_AUTO_PROVISION"] = "0"
+    vps_panel.register({"username": "buyer2", "password": "buyerpass99"})
+    n_create = len([c for c in fake.calls if c["method"] == "POST"
+                    and c["url"].endswith("/v1/services")])
+    code, obj = vps_panel.buy_vps("buyer2", {
+        "plan": "standard", "disk_gb": 5, "generate_password": True})
+    check("vps: auto off -> pending_payment, no Render call, pw shown once",
+          code == 201 and obj["order"]["status"] == "pending_payment"
+          and C.validate_ssh_password(obj.get("generated_password", "")) is None
+          and obj["generated_password"] not in open(P.panel_path()).read()
+          and len([c for c in fake.calls if c["method"] == "POST"
+                   and c["url"].endswith("/v1/services")]) == n_create)
+    code, obj = vps_panel.admin_vps_action(obj["order"]["id"], "approve", {})
+    check("vps: owner approve provisions pending order",
+          code == 201 and obj["order"]["status"] == "provisioning")
+    os.environ.pop("VPS_AUTO_PROVISION", None)
+
+    # awaiting_setup when Render env missing (no fake success)
+    os.environ.pop("RENDER_API_KEY", None)
+    os.environ.pop("RENDER_OWNER_ID", None)
+    vps_panel.register({"username": "buyer3", "password": "buyerpass99"})
+    code, obj = vps_panel.buy_vps("buyer3", {
+        "plan": "starter", "disk_gb": 5, "generate_password": True})
+    check("vps: missing Render setup -> awaiting_setup, honest error",
+          code == 503 and obj["order"]["status"] == "awaiting_setup"
+          and "RENDER_API_KEY" in obj["error"])
+
+    # Render failure -> failed status, key sanitized out of error
+    os.environ["RENDER_API_KEY"] = "rnd_testkey_never_log_me"
+    os.environ["RENDER_OWNER_ID"] = "tea-testowner"
+    fail_panel = P.Panel(
+        render_client=R.RenderClient(transport=_FakeRender(fail_create=True)))
+    fail_panel.register({"username": "buyer4", "password": "buyerpass99"})
+    code, obj = fail_panel.buy_vps("buyer4", {
+        "plan": "pro", "disk_gb": 25, "password": "Str0ng!Passw0rd"})
+    check("vps: Render failure -> failed, error sanitized",
+          code == 502 and obj["order"]["status"] == "failed"
+          and "rnd_secretkey123" not in json.dumps(obj)
+          and "rnd_testkey_never_log_me" not in json.dumps(obj), f"{obj}")
+    os.environ.pop("RENDER_API_KEY", None)
+    os.environ.pop("RENDER_OWNER_ID", None)
+
+    dash3 = P.render_dashboard()
+    check("vps: dashboard has Buy VPS + My dedicated VPS UI",
+          "Buy dedicated VPS" in dash3 and "My dedicated VPS" in dash3
+          and "vpsCards" in dash3 and "/panel/api/vps/buy" in dash3
+          and "Termius easy connect" in dash3)
+    admin_html3 = gwweb.render_admin(status)
+    check("vps: admin UI has orders, cost warning, approve/suspend/delete",
+          "Dedicated VPS orders" in admin_html3 and "vpsWarn" in admin_html3
+          and "/admin/panel/vps/" in admin_html3
+          and "Approve / provision" in admin_html3
+          and "Render cost" in admin_html3)
+    check("vps: landing shows dedicated specs, no Render cost",
+          "Dedicated VPS — choose your specs" in P.render_landing_section()
+          and "Pro Plus VPS" in P.render_landing_section())
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

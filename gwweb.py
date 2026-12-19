@@ -736,6 +736,48 @@ function loadPanelAdmin(){
     });
     $("psBody").innerHTML=body||"<tr><td colspan='4' class='sub'>no panel servers</td></tr>";
   });
+  loadVpsOrders();
+}
+function loadVpsOrders(){
+  api("/admin/panel/vps-orders").then(function(r){
+    if(r.status!==200){$("vpsBody").innerHTML="<tr><td colspan='6' class='sub'>HTTP "+r.status+"</td></tr>";return;}
+    var d=r.doc||{};
+    $("vpsWarn").innerHTML="<b>⚠ Cost warning:</b> "+esc(d.warning||"")+
+      (d.render_configured?"":" <b>RENDER_API_KEY / RENDER_OWNER_ID not set — buys wait as awaiting_setup.</b>");
+    var body="";
+    (d.orders||[]).forEach(function(o){
+      var actions="";
+      if(o.status==="pending_payment"||o.status==="awaiting_setup"||o.status==="failed")
+        actions+="<button class='btn pr' onclick='vpsAction(\""+o.id+"\",\"approve\")'>Approve / provision</button> ";
+      if(o.status!=="deleted"){
+        actions+="<button class='btn' onclick='vpsAction(\""+o.id+"\",\"refresh\")'>Refresh</button> ";
+        if(o.status==="suspended")
+          actions+="<button class='btn pr' onclick='vpsAction(\""+o.id+"\",\"resume\")'>Resume</button> ";
+        else if(o.render_service_id)
+          actions+="<button class='btn dng' onclick='vpsAction(\""+o.id+"\",\"suspend\")'>Suspend</button> ";
+        actions+="<button class='btn dng' onclick='vpsAction(\""+o.id+"\",\"delete\")'>Delete service</button>";
+      }
+      body+="<tr><td><b class='mono'>"+esc(o.user)+"</b><div class='sub mono'>ssh: "+esc(o.ssh_username)+"</div></td>"+
+        "<td>"+esc(o.label||o.plan)+"<div class='sub'>"+esc(o.cpu)+" · "+esc(o.ram_mb)+" MB · "+esc(o.disk_gb)+" GB</div></td>"+
+        "<td>$"+esc(o.price_usd)+"<div class='sub'>Render cost ~$"+esc(o.render_cost_usd)+" + disk ~$"+esc(o.disk_cost_usd)+"</div></td>"+
+        "<td>"+esc(o.status)+(o.error?"<div class='sub' style='color:var(--bad)'>"+esc(o.error)+"</div>":"")+"</td>"+
+        "<td class='mono' style='font-size:12px'>"+(o.termius?esc(o.termius.host)+":"+esc(o.termius.port):"—")+
+        (o.service_url?"<div><a href='"+esc(o.service_url)+"' target='_blank' rel='noopener'>instance</a></div>":"")+"</td>"+
+        "<td style='white-space:nowrap'>"+actions+"</td></tr>";
+    });
+    $("vpsBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no dedicated VPS orders yet</td></tr>";
+  });
+}
+function vpsAction(id,action){
+  var body={};
+  if(action==="delete"){
+    if(!confirm("Delete this dedicated VPS Render service? The customer's instance and disk are destroyed. This cannot be undone."))return;
+    body.confirm=true;
+  }
+  if(action==="suspend"&&!confirm("Suspend this dedicated VPS?"))return;
+  api("/admin/panel/vps/"+id+"/"+action,"POST",body).then(function(r){
+    toast(r.doc.ok?action+" ok: "+(r.doc.order?r.doc.order.status:""):(r.doc.error||"failed"),r.doc.ok);
+    loadVpsOrders();});
 }
 function setPanelPlan(name){
   var plan=$("plan-"+name).value;
@@ -888,6 +930,13 @@ def render_admin(status: dict) -> str:
           <table class="t"><thead><tr><th>User</th><th>Plan</th><th>Servers</th><th>Storage</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="pBody"></tbody></table>
           <div class="sub" style="margin-top:10px">Owner (first registered user, or PANEL_OWNER_USERNAMES) has the unlimited Owner plan, full admin control from their panel login, and cannot be suspended, plan-set or deleted. Set plan activates a paid plan for the chosen days (manual payment). Suspend blocks login, stops bot servers and revokes sessions. Reset 2FA clears a locked-out user's authenticator + recovery codes and revokes sessions. Delete user stops/deletes their bot servers and workspaces, removes their SSH account (home data kept) and revokes sessions.</div>
+        </div>
+        <div class="card2">
+          <h2>Dedicated VPS orders (Render instances)</h2>
+          <div class="sub" id="vpsWarn" style="margin-bottom:10px">loading…</div>
+          <table class="t"><thead><tr><th>Customer</th><th>Specs</th><th>Price / cost</th><th>Status</th><th>Termius</th><th>Actions</th></tr></thead>
+          <tbody id="vpsBody"></tbody></table>
+          <div class="sub" style="margin-top:10px">Each order is a separate paid Render service on your account. Approve/provision creates it (when auto-provision is off or setup was missing); suspend/resume/delete act on the Render service. Delete destroys the instance + disk.</div>
         </div>
         <div class="card2">
           <h2>Panel servers</h2>

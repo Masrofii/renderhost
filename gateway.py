@@ -1547,13 +1547,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     code, obj = runtime.panel.files_read(name, m.group(1), (qs.get("path") or [""])[0])
                 self._json(code, obj)
                 return
-            if path in ("/admin/panel/users", "/admin/panel/servers"):
+            if path in ("/admin/panel/users", "/admin/panel/servers",
+                        "/admin/panel/vps-orders"):
                 code = self._admin_auth()
                 if code:
                     self._admin_unauthorized(code)
                     return
                 self._json(200, runtime.panel.admin_users() if path.endswith("users")
-                           else runtime.panel.admin_servers())
+                           else runtime.panel.admin_servers()
+                           if path.endswith("servers")
+                           else runtime.panel.admin_vps_orders())
                 return
             if path == "/motd":
                 text = gwweb.render_motd(runtime.build_status(), color=False, user=None)
@@ -1684,6 +1687,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     code, obj = panel.create_server(name, payload)
                     self._json(code, obj)
                     return
+                if parsed.path == "/panel/api/vps/buy":
+                    code, obj = panel.buy_vps(name, payload)
+                    self._json(code, obj)
+                    return
+                mv = __import__("re").match(
+                    r"^/panel/api/vps/([a-f0-9]+)/refresh$", parsed.path)
+                if mv:
+                    code, obj = panel.refresh_vps_order(name, mv.group(1))
+                    self._json(code, obj)
+                    return
                 if parsed.path in ("/panel/api/2fa/setup", "/panel/api/2fa/enable",
                                    "/panel/api/2fa/disable"):
                     fn = {"setup": panel.twofa_setup, "enable": panel.twofa_enable,
@@ -1739,6 +1752,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     code, obj = panel.admin_reset_2fa(payload)
                 elif parsed.path == "/admin/panel/users/delete":
                     code, obj = panel.admin_delete_user(payload)
+                elif __import__("re").match(
+                        r"^/admin/panel/vps/([a-f0-9]+)/(approve|refresh|suspend|resume|delete)$",
+                        parsed.path):
+                    mv = __import__("re").match(
+                        r"^/admin/panel/vps/([a-f0-9]+)/(approve|refresh|suspend|resume|delete)$",
+                        parsed.path)
+                    code, obj = panel.admin_vps_action(mv.group(1), mv.group(2),
+                                                       payload)
                 else:
                     m = __import__("re").match(r"^/admin/panel/servers/([a-f0-9]+)/(stop|delete)$", parsed.path)
                     if not m:

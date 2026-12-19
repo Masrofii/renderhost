@@ -30,6 +30,7 @@ import time
 import urllib.parse
 
 import gwcommon as C
+import gwrender as R
 
 try:
     import resource
@@ -83,6 +84,13 @@ def panel_root() -> str:
 
 def payment_info() -> str:
     return os.environ.get("PANEL_PAYMENT_INFO", "").strip()
+
+
+def registration_enabled() -> bool:
+    """PANEL_REGISTRATION=off locks panel signup (dedicated-VPS child
+    instances: only the SSH user + locked owner exist there)."""
+    return os.environ.get("PANEL_REGISTRATION", "on").strip().lower() not in (
+        "off", "0", "false", "no")
 
 
 def _esc(v) -> str:
@@ -244,10 +252,14 @@ class Panel:
     """Panel state + bot process manager. ssh_upsert/ssh_delete are the
     gateway runtime's admin_user_upsert/admin_user_delete callables."""
 
-    def __init__(self, ssh_upsert=None, ssh_delete=None, logger=None):
+    def __init__(self, ssh_upsert=None, ssh_delete=None, logger=None,
+                 render_client=None, child_transport=None):
         self.lock = threading.RLock()
         self.ssh_upsert = ssh_upsert
         self.ssh_delete = ssh_delete
+        # Injectable for tests (fake transport); default builds from env.
+        self.render_client = render_client
+        self.child_transport = child_transport
         self.logger = logger or (lambda msg: None)
         self.procs: dict[str, subprocess.Popen] = {}
         self.log_handles: dict[str, object] = {}
@@ -263,7 +275,8 @@ class Panel:
             raw = {}
         return {"users": raw.get("users") or {}, "servers": raw.get("servers") or {},
                 "sessions": raw.get("sessions") or {},
-                "pending_2fa": raw.get("pending_2fa") or {}}
+                "pending_2fa": raw.get("pending_2fa") or {},
+                "vps_orders": raw.get("vps_orders") or {}}
 
     def _save(self, data: dict) -> None:
         os.makedirs(C.config_dir(), exist_ok=True)
@@ -280,6 +293,9 @@ class Panel:
         self.auth_attempts.setdefault(key, []).append(time.time())
 
     def register(self, payload: dict, ip: str = "") -> tuple[int, dict, str | None]:
+        if not registration_enabled():
+            return 403, {"ok": False,
+                         "error": "registration is disabled on this panel"}, None
         name = str(payload.get("username") or payload.get("name") or "").strip().lower()
         password = str(payload.get("password") or "")
         if not C.valid_username(name):
@@ -590,7 +606,12 @@ class Panel:
             data = self._load()
             servers = [self.public_server(s) for s in self._user_servers(data, name)]
         servers.sort(key=lambda s: s.get("created_at") or "")
-        return {"ok": True, "user": self.public_user(name), "servers": servers}
+        return {"ok": True, "user": self.public_user(name), "servers": servers,
+                "vps_orders": self.list_vps_orders(name),
+                "vps_catalog": R.public_catalog(),
+                "vps_disk_choices_gb": list(R.DISK_CHOICES_GB),
+                "vps_auto_provision": R.auto_provision(),
+                "registration_enabled": registration_enabled()}
 
     def _owned_server(self, data: dict, name: str, server_id: str) -> dict | None:
         server = data["servers"].get(str(server_id or ""))
@@ -1145,6 +1166,305 @@ class Panel:
                 return 404, {"ok": False, "error": "file not found"}
             return 200, {"ok": True}
 
+    # ---------------------------------------------------- dedicated VPS
+    def _render_client(self):
+        return self.render_client or R.RenderClient()
+
+    def _owner_usernames_for_child(self, data: dict) -> str:
+        env = owner_usernames_env()
+        if env:
+            return ",".join(sorted(env))
+        owners = sorted(n for n, u in data["users"].items()
+                        if u.get("role") == "owner")
+        return ",".join(owners)
+
+    def public_vps_order(self, order: dict, admin: bool = False) -> dict:
+        spec = R.catalog().get(order.get("plan"), {})
+        endpoint = order.get("termius") or {}
+        out = {
+            "id": order.get("id"), "user": order.get("user"),
+            "ssh_username": order.get("ssh_username"),
+            "plan": order.get("plan"), "label": spec.get("label"),
+            "cpu": spec.get("cpu"), "ram_mb": spec.get("ram_mb"),
+            "disk_gb": order.get("disk_gb"),
+            "price_usd": order.get("price_usd"),
+            "status": order.get("status"),
+            "render_service_id": order.get("render_service_id"),
+            "service_url": order.get("service_url"),
+            "termius": ({"host": endpoint.get("host"),
+                         "port": endpoint.get("port"),
+                         "username": order.get("ssh_username"),
+                         "auth": "SSH password or key"}
+                        if endpoint.get("host") else None),
+            "password_login": bool(order.get("password_hash")),
+            "has_pubkey": bool(order.get("pubkeys")),
+            "created_at": order.get("created_at"),
+            "expires_at": order.get("expires_at"),
+            "error": order.get("error") or None,
+            "payment_info": payment_info()
+                            if order.get("status") == "pending_payment" else "",
+        }
+        if admin:
+            # Owner-only: what Render charges the owner for this instance.
+            out["render_cost_usd"] = spec.get("render_cost_usd")
+            out["disk_cost_usd"] = round(
+                int(order.get("disk_gb") or 0) * R.DISK_COST_PER_GB_USD, 2)
+        return out
+
+    def _provision_order_locked(self, data: dict, order: dict) -> tuple[int, dict]:
+        """Create the Render service for an order. Caller holds the lock
+        and saves. Never logs/returns the API key or password hash."""
+        if not R.render_configured():
+            order["status"] = "awaiting_setup"
+            order["error"] = ("owner setup incomplete: set RENDER_API_KEY and "
+                              "RENDER_OWNER_ID on the main panel")
+            return 503, {"ok": False, "error": order["error"],
+                         "order": self.public_vps_order(order)}
+        order["status"] = "provisioning"
+        order["error"] = None
+        payload = R.build_create_payload(
+            order, owner_usernames=self._owner_usernames_for_child(data),
+            panel_name=panel_name())
+        try:
+            resp = self._render_client().create_service(payload)
+        except R.RenderError as exc:
+            order["status"] = "failed"
+            order["error"] = R.sanitize_error(str(exc),
+                                              R.render_config()["api_key"])
+            self.logger(f"VPS provision failed order={order['id']} "
+                        f"user={order['user']} error={order['error']}")
+            return 502, {"ok": False, "error": order["error"],
+                         "order": self.public_vps_order(order)}
+        svc = resp.get("service") if isinstance(resp.get("service"), dict) else resp
+        details = svc.get("serviceDetails") or {}
+        order["render_service_id"] = svc.get("id")
+        order["service_url"] = details.get("url") or svc.get("url")
+        order["status"] = "provisioning"  # deploy running; refresh -> live
+        self.logger(f"VPS provisioning order={order['id']} user={order['user']} "
+                    f"plan={order['plan']} service={order['render_service_id']}")
+        return 201, {"ok": True, "order": self.public_vps_order(order)}
+
+    def buy_vps(self, name: str, payload: dict) -> tuple[int, dict]:
+        plan = str(payload.get("plan") or "").strip().lower()
+        catalog = R.catalog()
+        if plan not in catalog:
+            return 400, {"ok": False, "error": "unknown VPS plan"}
+        try:
+            disk_gb = int(payload.get("disk_gb") or 5)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "disk_gb must be a number"}
+        if disk_gb not in R.DISK_CHOICES_GB:
+            return 400, {"ok": False, "error":
+                         f"disk must be one of {list(R.DISK_CHOICES_GB)} GB"}
+        ssh_user = str(payload.get("ssh_username") or name).strip().lower()
+        if not C.valid_username(ssh_user):
+            return 400, {"ok": False, "error": "invalid SSH username"}
+        raw_key = payload.get("pubkey") or payload.get("pubkeys") or ""
+        if isinstance(raw_key, str) and len(raw_key) > 4096:
+            return 400, {"ok": False, "error": "public key too long"}
+        has_key_input = bool(str(raw_key).strip()) if isinstance(raw_key, str) \
+            else bool(raw_key)
+        keys = C.normalize_pubkeys(raw_key)
+        if has_key_input and (not keys or len(keys) > 3):
+            return 400, {"ok": False, "error": "a valid SSH public key is required (max 3)"}
+        password = payload.get("password")
+        generate = bool(payload.get("generate_password"))
+        if password is not None and not isinstance(password, str):
+            return 400, {"ok": False, "error": "password must be a string"}
+        if password and generate:
+            return 400, {"ok": False, "error": "provide password or generate_password, not both"}
+        if not keys and not password and not generate:
+            return 400, {"ok": False, "error":
+                         "add an SSH public key and/or a password (min 12 characters)"}
+        if password:
+            err = C.validate_ssh_password(password, ssh_user)
+            if err:
+                return 400, {"ok": False, "error": err}
+        if self._rate_limited(f"vps:{name}"):
+            return 429, {"ok": False, "error": "too many buy attempts, try again later"}
+        generated = None
+        with self.lock:
+            data = self._load()
+            user = data["users"].get(name)
+            if not user:
+                return 404, {"ok": False, "error": "user not found"}
+            if user.get("suspended"):
+                return 403, {"ok": False, "error": "account suspended"}
+            owner = is_owner_name(name, user)
+            active = [o for o in data["vps_orders"].values()
+                      if o.get("user") == name
+                      and o.get("status") in R.ACTIVE_STATUSES]
+            if active and not owner:
+                return 409, {"ok": False, "error":
+                             "you already have a dedicated VPS (max 1 per customer)"}
+            if generate:
+                generated = C.generate_ssh_password()
+                password = generated
+            now = time.time()
+            order = {
+                "id": secrets.token_hex(6), "user": name,
+                "ssh_username": ssh_user, "plan": plan, "disk_gb": disk_gb,
+                "price_usd": catalog[plan]["price_usd"],
+                "status": "pending_payment", "pubkeys": keys,
+                # Hash only (0600 panel.json); plaintext never stored.
+                "password_hash": C.hash_ssh_password(password) if password else "",
+                "render_service_id": None, "service_url": None,
+                "termius": None, "error": None,
+                "created_at": C.iso_time(now), "expires_at": now + 30 * 86400,
+            }
+            data["vps_orders"][order["id"]] = order
+            if R.auto_provision():
+                code, obj = self._provision_order_locked(data, order)
+            else:
+                code, obj = 201, {"ok": True,
+                                  "order": self.public_vps_order(order)}
+            self._save(data)
+        self._note_attempt(f"vps:{name}")
+        self.logger(f"VPS buy user={name} plan={plan} disk={disk_gb}GB "
+                    f"status={order['status']} auto={R.auto_provision()}")
+        if generated and obj.get("ok"):
+            obj["generated_password"] = generated  # shown once
+        elif generated and order["status"] == "awaiting_setup":
+            obj["generated_password"] = generated
+        return code, obj
+
+    def list_vps_orders(self, name: str) -> list[dict]:
+        with self.lock:
+            data = self._load()
+            mine = [o for o in data["vps_orders"].values()
+                    if o.get("user") == name]
+        mine.sort(key=lambda o: o.get("created_at") or "")
+        return [self.public_vps_order(o) for o in mine]
+
+    def _refresh_order_locked(self, order: dict) -> None:
+        """Poll Render + child status; update order in place (caller saves).
+        Best-effort: failures keep the last known state."""
+        if order.get("status") in ("deleted", "pending_payment",
+                                   "awaiting_setup", "failed"):
+            return
+        service_id = order.get("render_service_id")
+        if service_id and R.render_configured():
+            client = self._render_client()
+            try:
+                svc = client.get_service(service_id)
+                svc = svc.get("service") if isinstance(svc.get("service"), dict) else svc
+                details = svc.get("serviceDetails") or {}
+                if details.get("url"):
+                    order["service_url"] = details["url"]
+                if svc.get("suspended") or details.get("suspended"):
+                    order["status"] = "suspended"
+                elif order.get("status") == "suspended":
+                    order["status"] = "provisioning"
+                deploys = client.list_deploys(service_id, limit=1)
+                if deploys:
+                    dep = deploys[0].get("deploy") or deploys[0]
+                    if dep.get("status") == "live" \
+                            and order.get("status") == "provisioning":
+                        order["status"] = "live"
+                    elif dep.get("status") in ("build_failed", "update_failed",
+                                               "canceled", "deactivated"):
+                        order["error"] = f"Render deploy {dep.get('status')}"
+            except R.RenderError as exc:
+                order["error"] = R.sanitize_error(
+                    str(exc), R.render_config()["api_key"])
+        if order.get("service_url") and order.get("status") != "suspended":
+            child = R.fetch_child_status(order["service_url"],
+                                         transport=self.child_transport)
+            endpoint = R.child_termius_endpoint(child)
+            if endpoint:
+                order["termius"] = endpoint
+                order["status"] = "live"
+                order["error"] = None
+
+    def refresh_vps_order(self, name: str, order_id: str,
+                          admin: bool = False) -> tuple[int, dict]:
+        with self.lock:
+            data = self._load()
+            order = data["vps_orders"].get(str(order_id or ""))
+            if not order or (not admin and order.get("user") != name):
+                return 404, {"ok": False, "error": "VPS order not found"}
+            self._refresh_order_locked(order)
+            self._save(data)
+            return 200, {"ok": True,
+                         "order": self.public_vps_order(order, admin=admin)}
+
+    def admin_vps_orders(self) -> dict:
+        with self.lock:
+            data = self._load()
+            orders = [self.public_vps_order(o, admin=True)
+                      for o in data["vps_orders"].values()]
+        orders.sort(key=lambda o: o.get("created_at") or "")
+        return {"ok": True, "orders": orders, "catalog": R.catalog(),
+                "disk_choices_gb": list(R.DISK_CHOICES_GB),
+                "auto_provision": R.auto_provision(),
+                "render_configured": R.render_configured(),
+                "warning": ("Auto-provision is ON: every logged-in buy creates "
+                            "a real paid Render service on your account "
+                            "immediately (max 1 per customer). Set "
+                            "VPS_AUTO_PROVISION=0 to approve after payment."
+                            if R.auto_provision() else
+                            "Auto-provision OFF: buys wait as pending_payment "
+                            "until you approve/provision them.")}
+
+    def admin_vps_action(self, order_id: str, action: str,
+                         payload: dict | None = None) -> tuple[int, dict]:
+        payload = payload or {}
+        with self.lock:
+            data = self._load()
+            order = data["vps_orders"].get(str(order_id or ""))
+            if not order:
+                return 404, {"ok": False, "error": "VPS order not found"}
+            if action == "approve":
+                if order.get("status") not in ("pending_payment",
+                                               "awaiting_setup", "failed"):
+                    return 409, {"ok": False, "error":
+                                 f"cannot provision from status {order.get('status')}"}
+                code, obj = self._provision_order_locked(data, order)
+                self._save(data)
+                if obj.get("order"):
+                    obj["order"] = self.public_vps_order(order, admin=True)
+                return code, obj
+            if action == "refresh":
+                self._refresh_order_locked(order)
+                self._save(data)
+                return 200, {"ok": True,
+                             "order": self.public_vps_order(order, admin=True)}
+            if action in ("suspend", "resume", "delete"):
+                if action == "delete" and payload.get("confirm") is not True:
+                    return 400, {"ok": False, "error":
+                                 "confirm=true is required to delete a dedicated VPS"}
+                service_id = order.get("render_service_id")
+                if service_id:
+                    if not R.render_configured():
+                        return 503, {"ok": False, "error":
+                                     "RENDER_API_KEY/RENDER_OWNER_ID not set"}
+                    client = self._render_client()
+                    try:
+                        if action == "suspend":
+                            client.suspend_service(service_id)
+                        elif action == "resume":
+                            client.resume_service(service_id)
+                        else:
+                            client.delete_service(service_id)
+                    except R.RenderError as exc:
+                        err = R.sanitize_error(str(exc),
+                                               R.render_config()["api_key"])
+                        order["error"] = err
+                        self._save(data)
+                        return 502, {"ok": False, "error": err,
+                                     "order": self.public_vps_order(order, admin=True)}
+                order["status"] = {"suspend": "suspended", "resume": "provisioning",
+                                   "delete": "deleted"}[action]
+                if action == "delete":
+                    order["termius"] = None
+                order["error"] = None
+                self._save(data)
+                self.logger(f"VPS admin {action} order={order['id']} "
+                            f"user={order['user']} service={service_id}")
+                return 200, {"ok": True,
+                             "order": self.public_vps_order(order, admin=True)}
+            return 400, {"ok": False, "error": "unknown VPS action"}
+
     # -------------------------------------------------------------- admin
     def admin_users(self) -> dict:
         with self.lock:
@@ -1329,30 +1649,57 @@ def render_landing_section() -> str:
                 "— activated manually by the admin after payment.</div>") if pay else \
         "<div class='sub' style='margin-top:12px'>Paid plans are activated manually by the admin after payment.</div>"
     templates = " · ".join(_esc(t["label"]) for t in TEMPLATES.values())
+    reg = registration_enabled()
+    cta = ('<a class="btn pr" href="/register">Create free account</a>' if reg
+           else '<span class="tag bad">Registration disabled</span>')
+    vps_cards = []
+    for key, spec in R.public_catalog().items():
+        vps_cards.append(
+            f"<div class='card' style='margin-top:0'><h2>{_esc(spec['label'])} VPS</h2>"
+            f"<div class='price' style='font-size:28px;font-weight:800'>${spec['price_usd']}"
+            f"<span class='sub'>/30 days</span></div><div class='sub'>{_esc(spec['cpu'])} · "
+            f"{spec['ram_mb']} MB RAM<br>Disk 5/10/25 GB · your own dedicated instance<br>"
+            f"SSH password or key · Termius endpoint</div>"
+            f"<div style='margin-top:12px'><a class='btn pr' href='/panel'>Buy {_esc(spec['label'])}</a></div></div>")
     return f"""
 <section class="card" style="margin-bottom:16px">
   <h1>Your SSH VPS + bot servers, one panel</h1>
   <div class="sub">Create an account, choose a plan, launch an isolated SSH VPS or a 24/7 bot
   server (Discord / Telegram / Python / Node / Bash / static), then control it from the panel:
-  start, stop, live console, file manager and env vars. Honest small plans on one node —
-  no fake terabytes.</div>
+  start, stop, live console, file manager and env vars. Or buy a <b>dedicated VPS</b>:
+  your own instance with chosen CPU/RAM/disk specs. Honest plans — no fake terabytes.</div>
   <div class="row" style="justify-content:flex-start;margin-top:14px">
-    <a class="btn pr" href="/register">Create free account</a>
+    {cta}
     <a class="btn" href="/login">Login</a>
     <a class="btn" href="/panel">Open panel</a>
   </div>
   <div class="sub" style="margin-top:12px">Templates: {templates}</div>
 </section>
-<section style="margin-bottom:16px"><h2>Plans</h2><div class="grid">{''.join(cards)}</div>{pay_html}</section>
+<section style="margin-bottom:16px"><h2>Dedicated VPS — choose your specs</h2>
+<div class="grid">{''.join(vps_cards)}</div>
+<div class="sub" style="margin-top:12px">Each buyer gets a brand-new dedicated instance with its
+own disk and SSH login. Payment is manual{(': ' + _esc(pay)) if pay else ''}.</div></section>
+<section style="margin-bottom:16px"><h2>Plans (shared)</h2><div class="grid">{''.join(cards)}</div>{pay_html}</section>
 """
 
 
 def render_auth_page(mode: str) -> str:
     is_login = mode == "login"
+    if not is_login and not registration_enabled():
+        return _page("Registration disabled · Panel", """
+<div class="card" style="max-width:440px;margin:40px auto">
+  <h1>Registration disabled</h1>
+  <div class="sub">Signups are closed on this panel (dedicated instance).
+  Use your SSH login, or sign in if you already have an account.</div>
+  <div style="margin-top:16px"><a class="btn pr" href="/login">Login</a>
+  <a class="btn" href="/">Home</a></div>
+</div>""")
     title = "Login" if is_login else "Create account"
     endpoint = "/panel/api/login" if is_login else "/panel/api/register"
-    other = ("New here? <a href='/register'>Create a free account</a>" if is_login
-             else "Already have an account? <a href='/login'>Login</a>")
+    other = ("New here? <a href='/register'>Create a free account</a>"
+             if is_login and registration_enabled()
+             else "Already have an account? <a href='/login'>Login</a>"
+             if not is_login else "Registration is disabled on this panel")
     body = f"""
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>{title}</h1>
@@ -1418,7 +1765,7 @@ DASHBOARD_JS = r"""
 function $(id){return document.getElementById(id);}
 function esc(s){var d=document.createElement("span");d.textContent=(s==null?"":String(s));return d.innerHTML;}
 function fmtBytes(n){n=+n||0;var u=["B","KB","MB","GB"];var i=0;while(n>=1024&&i<3){n/=1024;i++;}return n.toFixed(1)+" "+u[i];}
-var ME=null,SERVERS=[],CURRENT=null;
+var ME=null,SERVERS=[],CURRENT=null,VPS_ORDERS=[],VPS_CATALOG={},VPS_DISKS=[5,10,25];
 function api(path,method,body){
   var o={method:method||"GET",headers:{"Content-Type":"application/json","X-Panel-Request":"1"}};
   if(body!==undefined)o.body=JSON.stringify(body);
@@ -1429,7 +1776,8 @@ function msg(t,ok){var m=$("msg");m.textContent=t||"";m.className="msg "+(ok?"ok
 function refresh(){
   return api("/panel/api/me").then(function(x){
     if(x.s===401){location.href="/login";return;}
-    ME=x.j.user;SERVERS=x.j.servers||[];
+    ME=x.j.user;SERVERS=x.j.servers||[];VPS_ORDERS=x.j.vps_orders||[];
+    VPS_CATALOG=x.j.vps_catalog||{};VPS_DISKS=x.j.vps_disk_choices_gb||[5,10,25];
     $("who").innerHTML=esc(ME.username)+" · "+esc(ME.plan_label)+" plan"+
       (ME.is_owner?" <span class='tag ok'>Owner</span>":"");
     $("adminLink").style.display=ME.is_owner?"inline-block":"none";
@@ -1443,8 +1791,75 @@ function refresh(){
       :(ME.payment_info?("Upgrade: "+ME.payment_info+" — admin activates manually after payment.")
       :"Paid plans are activated manually by the admin after payment.");
     render2fa();
+    renderVps();
     renderServers();
   });
+}
+function renderVps(){
+  var cards="";
+  Object.keys(VPS_CATALOG).forEach(function(key){
+    var p=VPS_CATALOG[key];
+    cards+="<div class='card' style='margin-top:0'><h2>"+esc(p.label)+"</h2>"+
+      "<div class='price'>$"+esc(p.price_usd)+"<span class='sub'>/30 days</span></div>"+
+      "<div class='sub'>"+esc(p.cpu)+" · "+esc(p.ram_mb)+" MB RAM<br>Your own dedicated instance + disk<br>SSH password or key · Termius endpoint</div>"+
+      "<div style='margin-top:10px'><button class='btn pr' onclick=\"selectVpsPlan('"+esc(key)+"')\">Choose "+esc(p.label)+"</button></div></div>";
+  });
+  $("vpsCards").innerHTML=cards;
+  var sel=$("vpsPlan");
+  if(sel&&!sel.options.length){
+    Object.keys(VPS_CATALOG).forEach(function(key){
+      var o=document.createElement("option");o.value=key;
+      o.textContent=VPS_CATALOG[key].label+" — $"+VPS_CATALOG[key].price_usd+"/30 days";
+      sel.appendChild(o);});
+    VPS_DISKS.forEach(function(gb){
+      var o=document.createElement("option");o.value=gb;o.textContent=gb+" GB disk";
+      $("vpsDisk").appendChild(o);});
+    if(ME&&!$("vpsUser").value)$("vpsUser").value=ME.username;
+  }
+  var html="";
+  VPS_ORDERS.forEach(function(o){
+    var tag=o.status==="live"?"tag ok":(o.status==="failed"||o.status==="suspended"?"tag bad":"tag");
+    html+="<div class='card'><div class='row'><strong>"+esc(o.label||o.plan)+" dedicated VPS</strong>"+
+      "<span class='"+tag+"'>"+esc(o.status)+"</span></div>"+
+      "<div class='sub'>"+esc(o.cpu)+" · "+esc(o.ram_mb)+" MB RAM · "+esc(o.disk_gb)+" GB disk · $"+esc(o.price_usd)+"/30 days"+
+      (o.expires_at?" · expires "+new Date(o.expires_at*1000).toLocaleDateString():"")+"</div>";
+    if(o.termius){
+      html+="<div class='sub'><b>Termius easy connect</b> — no apps:</div><pre>Host: "+esc(o.termius.host)+
+        "\nPort: "+esc(o.termius.port)+"\nUsername: "+esc(o.termius.username)+
+        "\nAuth: SSH password or key\n\nssh -p "+esc(o.termius.port)+" "+esc(o.termius.username)+"@"+esc(o.termius.host)+"</pre>";
+    }else if(o.status==="pending_payment"){
+      html+="<div class='sub'>Waiting for payment confirmation. "+esc(o.payment_info||"Pay the owner, then your VPS is provisioned.")+"</div>";
+    }else if(o.status==="awaiting_setup"){
+      html+="<div class='sub'>Order received — owner setup incomplete, provisioning starts once configured.</div>";
+    }else if(o.status!=="deleted"){
+      html+="<div class='sub'>Provisioning… your Termius host/port appears here when the instance is live. Tap Refresh status.</div>";
+    }
+    if(o.service_url)html+="<div class='sub'>Instance: <a href='"+esc(o.service_url)+"' target='_blank' rel='noopener'>"+esc(o.service_url)+"</a></div>";
+    if(o.error)html+="<div class='sub' style='color:var(--bad)'>"+esc(o.error)+"</div>";
+    if(o.status!=="deleted")
+      html+="<div style='margin-top:10px'><button class='btn' onclick=\"refreshVps('"+esc(o.id)+"')\">Refresh status</button></div>";
+    html+="</div>";
+  });
+  $("vpsOrders").innerHTML=html||"<div class='card sub'>No dedicated VPS yet — choose specs above and buy.</div>";
+}
+function selectVpsPlan(key){$("vpsPlan").value=key;$("vpsBuyCard").scrollIntoView({behavior:"smooth"});}
+function refreshVps(id){
+  api("/panel/api/vps/"+id+"/refresh","POST",{}).then(function(x){
+    msg(x.j.ok?"status: "+x.j.order.status:(x.j.error||"failed"),x.j.ok);refresh();});}
+function buyVps(){
+  var body={plan:$("vpsPlan").value,disk_gb:parseInt($("vpsDisk").value,10),
+    ssh_username:$("vpsUser").value.trim().toLowerCase(),
+    pubkey:$("vpsKey").value.trim()};
+  if($("vpsPw").value)body.password=$("vpsPw").value;
+  if($("vpsGenPw").checked)body.generate_password=true;
+  if(!confirm("Buy "+body.plan+" dedicated VPS ("+body.disk_gb+" GB disk)?"))return;
+  api("/panel/api/vps/buy","POST",body).then(function(x){
+    if(x.j.generated_password){
+      var out=$("vpsGenPwOut");out.style.display="block";
+      out.textContent="Generated SSH password — save it now, shown once:\n"+x.j.generated_password;
+    }
+    msg(x.j.ok?"VPS order created: "+x.j.order.status:(x.j.error||"buy failed"),x.j.ok);
+    refresh();});
 }
 function renderServers(){
   var html="";
@@ -1659,6 +2074,24 @@ def render_dashboard() -> str:
 <div class="sub" id="usage"></div></div>
 <div class="row"><a class="btn" href="/">Home</a><a class="btn pr" id="adminLink" href="/admin" style="display:none">Admin</a><button class="btn" id="logout">Logout</button></div></div>
 <div id="msg" class="msg"></div>
+<div class="card" id="vpsBuyCard"><h2>Buy dedicated VPS — your own instance</h2>
+<div class="sub">Choose specs and buy: a brand-new dedicated instance is created for you with its
+own disk, SSH user (password or key) and Termius host/port. Max 1 dedicated VPS per customer.
+Payment is manual — see payment info in Plans below.</div>
+<div class="grid" id="vpsCards" style="margin-top:14px"></div>
+<label>Specs</label><select class="inp" id="vpsPlan"></select>
+<label>Disk</label><select class="inp" id="vpsDisk"></select>
+<label>SSH username</label><input class="inp" id="vpsUser" pattern="[a-z_][a-z0-9_-]{{0,31}}">
+<label>SSH public key (optional if password set)</label>
+<textarea class="inp mono" id="vpsKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea>
+<label>SSH password (optional if key set, min 12 characters)</label>
+<input class="inp" type="password" id="vpsPw" autocomplete="new-password" placeholder="strong SSH password">
+<label style="text-transform:none;letter-spacing:0"><input type="checkbox" id="vpsGenPw">
+Generate a password for me (shown once)</label>
+<pre class="mono" id="vpsGenPwOut" style="display:none"></pre>
+<div style="margin-top:14px"><button class="btn pr" onclick="buyVps()">Buy VPS</button></div>
+<h2 style="margin-top:22px">My dedicated VPS</h2>
+<div id="vpsOrders"></div></div>
 <div class="card"><h2>Create server</h2>
 <form id="createForm">
   <label>Server name</label><input class="inp" id="cName" pattern="[a-z0-9][a-z0-9_-]{{0,31}}" required placeholder="my-bot">

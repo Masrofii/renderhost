@@ -52,6 +52,36 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   CSRF header required on panel POSTs). Bot processes run in their own
   process group with file-size/CPU/nofile rlimits, as the customer's isolated
   Linux user when one exists, otherwise as the container user.
+- **Dedicated VPS (own Render instance per buyer)**: dashboard **Buy
+  dedicated VPS** — customer chooses specs (Starter 0.5 CPU/512 MB $10/30d,
+  Standard 1 CPU/2 GB $30, Pro 2 CPU/4 GB $95, Pro Plus 4 CPU/8 GB $190;
+  disk 5/10/25 GB; sell prices overridable via `VPS_CATALOG_JSON`), SSH
+  username, and a password (set or generated, shown once) and/or public
+  key, then buys. The panel creates a **brand-new Render web service** in
+  the owner's account running this repo (Docker, branch `ssh-gateway`,
+  own persistent disk at `/data`, health check `/health`) with only that
+  customer as SSH user, `PANEL_REGISTRATION=off`, owner usernames locked,
+  Pinggy relay on (own Termius host/port, shown in **My dedicated VPS**
+  after status refresh polls Render + the child's `/api/status`), and the
+  SSH password seeded as a sha512crypt **hash only**
+  (`GATEWAY_PASSWORD_HASHES_JSON`, materialized into the child's
+  `password_hashes.json` on first boot). No `TUNNEL_TOKEN` and never the
+  `RENDER_API_KEY` is passed to a child. Orders/instances are stored in
+  `panel.json` (`pending_payment|awaiting_setup|provisioning|live|
+  suspended|deleted|failed`, 30-day expiry). **Cost risk — read this:**
+  by default `VPS_AUTO_PROVISION=1`, so *every logged-in buy immediately
+  creates a real paid Render service on the owner's account* (guardrails:
+  max 1 dedicated VPS per non-owner customer, buy rate limit, owner
+  unlimited). Render charges the owner roughly $7/$25/$85/$175 per month
+  for starter/standard/pro/pro_plus plus ~$0.25/GB disk — shown only in
+  the owner/admin view next to the sell price. Payment itself is manual
+  (`PANEL_PAYMENT_INFO`); with auto-provision on, a customer who never
+  pays still costs you an instance until you suspend/delete it in
+  `/admin` (Dedicated VPS orders: approve/provision, refresh, suspend,
+  resume, delete service with confirm). Set `VPS_AUTO_PROVISION=0` to
+  make buys wait as `pending_payment` for your one-tap approve after
+  payment. If `RENDER_API_KEY`/`RENDER_OWNER_ID` are unset, buys land in
+  `awaiting_setup` with a clear owner message — no fake success.
 - **Panel owner**: the owner gets the unlimited **Owner** plan (999 servers,
   4096 MB, no expiry, no upgrade UI) and full admin control from their panel
   login — no `GATEWAY_ADMIN_TOKEN` needed (the token still works as a
@@ -133,6 +163,16 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `PANEL_OWNER_USERNAMES` | optional (recommended) | Comma-separated panel usernames that are owners (unlimited Owner plan + full admin control via panel login). When set, env wins over the first-registered bootstrap owner. Set it to lock/revoke ownership |
 | `PANEL_PAYMENT_INFO` | optional | Payment instructions shown on pricing/dashboard (e.g. crypto address + contact). Paid plans stay manual: customer pays, admin sets the plan in `/admin` |
 | `PANEL_NAME` | optional | Issuer name for panel 2FA authenticator entries (default `SSH Gateway Panel`) |
+| `PANEL_REGISTRATION` | no | `off` disables panel signup (403 + UI hidden). Set automatically on dedicated-VPS child instances |
+| `RENDER_API_KEY` | for dedicated VPS | Owner's Render API key (main panel only; never logged, returned, or passed to child instances) |
+| `RENDER_OWNER_ID` | for dedicated VPS | Render owner/workspace ID (`tea-…`) new VPS services are created under |
+| `RENDER_REPO_URL` | no | Repo child VPS services build from (default `https://github.com/Masrofii/renderhost`) |
+| `RENDER_BRANCH` | no | Branch child VPS services deploy (default `ssh-gateway`) |
+| `RENDER_REGION` | no | Region for child VPS services (default `frankfurt`) |
+| `VPS_AUTO_PROVISION` | no | Default `1`: buy = provision immediately (real paid Render service per buy, max 1/customer). `0` = buys wait `pending_payment` for owner approve after manual payment |
+| `VPS_CATALOG_JSON` | no | Override sell prices/labels, e.g. `{"starter":{"price_usd":8}}` |
+| `GATEWAY_PASSWORD_HASHES_JSON` | child only | Seed SSH password hashes `{"user":"$6$…"}` set by the main panel on dedicated-VPS children; materialized into `password_hashes.json` (0600) on first boot, then the file wins |
+| `VPS_SINGLE_USER` | child only | The one SSH customer on a dedicated-VPS child instance (informational) |
 | `TS_AUTH_KEY` | optional | Tailscale auth key for tailscaled (Funnel :443 + tailnet serve :2222). Preferred name; set this one on Render. Use a reusable key |
 | `TAILSCALE_AUTHKEY` | optional | Legacy alias for the same key — either name works, `TS_AUTH_KEY` wins if both set |
 | `TAILSCALE_HOSTNAME` | no | Node hostname (default `ssh-commandor`) |
@@ -149,7 +189,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 - `gateway.py` — orchestrator, HTTP server, supervisor, deep health check, quota monitor, admin API, Pinggy public relay + tailscale relay
 - `gwcommon.py` — config, quota helpers, stats, DNS/network info, offline status, admin guards
 - `gwweb.py` — SSH MOTD renderer, landing/status page, hosted admin manager page
-- `gwpanel.py` — sellable panel: accounts/sessions, plans, bot process manager + watchdog, file manager, SSH-VPS provisioning, landing/dashboard rendering
+- `gwpanel.py` — sellable panel: accounts/sessions, plans, bot process manager + watchdog, file manager, SSH-VPS provisioning, dedicated-VPS orders, landing/dashboard rendering
+- `gwrender.py` — dedicated-VPS catalog + Render API client (injectable transport), child create-payload builder, child status/Termius endpoint parsing
 
 ## Panel routes
 
@@ -160,11 +201,15 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   `POST /panel/api/2fa/setup|enable|disable`,
   `POST /panel/api/servers`, `POST /panel/api/servers/<id>/start|stop|restart|delete|settings|ssh-key|ssh-password`,
   `GET /panel/api/servers/<id>/log|files|files/read`,
-  `POST /panel/api/servers/<id>/files/write|upload|delete`;
+  `POST /panel/api/servers/<id>/files/write|upload|delete`,
+  `POST /panel/api/vps/buy`, `POST /panel/api/vps/<id>/refresh`
+  (dedicated VPS; `GET /panel/api/me` also returns `vps_orders` + catalog);
   admin (owner session or `X-Admin-Token`; cookie mutations need
-  `X-Panel-Request: 1`): `GET /admin/panel/users|servers`,
+  `X-Panel-Request: 1`): `GET /admin/panel/users|servers|vps-orders`,
   `POST /admin/panel/users/plan|suspend|reset-2fa|delete` (delete needs
-  `confirm: true`), `POST /admin/panel/servers/<id>/stop|delete`
+  `confirm: true`), `POST /admin/panel/servers/<id>/stop|delete`,
+  `POST /admin/panel/vps/<id>/approve|refresh|suspend|resume|delete`
+  (delete needs `confirm: true`)
 - Existing routes unchanged: `/health`, `/api/status`, `POST /signup`,
   `/admin/users`, `/admin/signup-requests`, `/admin/logs`, `/admin/repair`
 - `gwshell.py` — login shell wrapper, RLIMIT setup, restricted cleanup shell
