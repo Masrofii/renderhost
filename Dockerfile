@@ -35,6 +35,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # VPS tools preinstalled: SSH users are non-root (no apt/sudo inside).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-server \
+        openssh-client \
         python3 \
         python3-pip \
         python3-qrcode \

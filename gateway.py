@@ -39,6 +39,7 @@ SSHD_BIN = "/usr/sbin/sshd"
 CLOUDFLARED_BIN = "/usr/local/bin/cloudflared"
 TAILSCALE_BIN = "/usr/local/bin/tailscale"
 TAILSCALED_BIN = "/usr/local/bin/tailscaled"
+SSH_CLIENT_BIN = "/usr/bin/ssh"
 
 
 def tailscale_configured() -> bool:
@@ -311,7 +312,9 @@ class GatewayRuntime:
     def __init__(self):
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
-        self.procs: dict[str, subprocess.Popen | None] = {"sshd": None, "cloudflared": None, "tailscale": None}
+        self.procs: dict[str, subprocess.Popen | None] = {"sshd": None, "cloudflared": None, "tailscale": None, "pinggy": None}
+        self.pinggy_failures = 0
+        self._pinggy_exit_pid = None
         self.log_handles: dict[str, object] = {}
         self.pending_repairs: dict[str, str] = {}
         self.next_retry: dict[str, float] = {}
@@ -351,6 +354,9 @@ class GatewayRuntime:
                                "funnel": False, "serve": False, "error": None,
                                "funnel_port": C.tailscale_funnel_port(),
                                "tailnet_port": 2222, "bootstrapping": False},
+                "pinggy": {"alive": False, "pid": None, "restarts": 0, "last_restart": None,
+                            "enabled": C.pinggy_enabled(), "address": None,
+                            "provider": "pinggy", "error": None},
             },
             "quota": {"interval_sec": C.quota_interval_sec(), "over_quota": [], "last_kill": None},
         }
@@ -479,6 +485,32 @@ class GatewayRuntime:
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=handle,
                                         stderr=subprocess.STDOUT, start_new_session=True)
                 first_run = True  # bootstrap is idempotent; run it every start
+            elif name == "pinggy":
+                if not C.pinggy_enabled():
+                    return False
+                exe = shutil_which("ssh") or SSH_CLIENT_BIN
+                if not os.path.isfile(exe):
+                    self.log("ssh client not in image (Dockerfile installs "
+                             "openssh-client); Pinggy relay stays down")
+                    comp0 = self.health["components"]["pinggy"]
+                    comp0["alive"] = False
+                    comp0["error"] = "ssh client missing from image"
+                    return False
+                # Stale endpoint from a previous run must not be shown
+                # as working while the new relay connects.
+                C.clear_public_ssh()
+                comp0 = self.health["components"]["pinggy"]
+                comp0["address"] = None
+                comp0["error"] = None
+                comp0["enabled"] = True
+                cmd = [exe] + C.pinggy_args()
+                # PIPE, not the log handle: a reader thread parses the
+                # assigned tcp://host:port, masks the token, and only
+                # then writes lines to pinggy.log.
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT,
+                                        start_new_session=True)
             else:
                 return False
             self.procs[name] = proc
@@ -490,11 +522,65 @@ class GatewayRuntime:
             self.log(f"started {name} pid={proc.pid}")
             if name == "tailscale" and first_run:
                 self._bootstrap_tailscale(sock)
+            if name == "pinggy":
+                threading.Thread(target=self._pinggy_reader, args=(proc,),
+                                 daemon=True, name="pinggy-reader").start()
             return True
         except Exception as exc:
             self.log(f"failed to start {name}: {exc}")
             self.health["components"][name]["alive"] = False
             return False
+
+    def _pinggy_reader(self, proc) -> None:
+        """Drain Pinggy ssh output: mask token, log, publish endpoint.
+
+        On EOF (relay disconnected / free session expired) the public
+        endpoint is cleared so the UI stops showing a dead host:port;
+        the supervisor restarts the component with backoff."""
+        token = C.pinggy_token()
+        comp = self.health["components"]["pinggy"]
+        log_path = os.path.join(C.log_dir(), "pinggy.log")
+        try:
+            if proc.stdout is not None:
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    safe = mask_secret(line, token)
+                    try:
+                        os.makedirs(C.log_dir(), exist_ok=True)
+                        with open(log_path, "a", encoding="utf-8") as f:
+                            f.write(safe + "\n")
+                    except OSError:
+                        pass
+                    addr = C.parse_pinggy_address(line)
+                    if addr:
+                        try:
+                            C.write_public_ssh(addr["host"], addr["port"],
+                                               addr["provider"])
+                        except (OSError, ValueError) as exc:
+                            comp["error"] = f"public endpoint write failed: {exc}"
+                            continue
+                        comp["address"] = f"{addr['host']}:{addr['port']}"
+                        comp["provider"] = addr["provider"]
+                        comp["error"] = None
+                        self.pinggy_failures = 0
+                        self.log("pinggy relay ready: Termius host "
+                                 f"{addr['host']} port {addr['port']} "
+                                 "(public TCP -> sshd 127.0.0.1:22)")
+                        with self.lock:
+                            self.write_health_locked()
+        except Exception as exc:  # reader must never kill the gateway
+            comp["error"] = f"pinggy reader error: {exc}"
+        finally:
+            # Only clear if this proc is still the current one (a newer
+            # relay may already have published a fresh address).
+            if self.procs.get("pinggy") is proc:
+                C.clear_public_ssh()
+                comp["address"] = None
+                if not self.stop_event.is_set():
+                    comp["error"] = comp.get("error") or \
+                        "pinggy relay disconnected; restarting with backoff"
+                with self.lock:
+                    self.write_health_locked()
 
     def _bootstrap_tailscale(self, sock: str) -> None:
         """Join tailnet (once; state persists) + (re)apply serve/funnel.
@@ -629,6 +715,10 @@ class GatewayRuntime:
             self.health["components"][name]["attempted"] = True
             if ok:
                 self.next_retry.pop(name, None)
+            elif name == "pinggy":
+                self.pinggy_failures += 1
+                delay = min(300, 10 * (2 ** min(self.pinggy_failures - 1, 5)))
+                self.next_retry[name] = time.time() + delay
             else:
                 self.next_retry[name] = time.time() + (600 if name == "tailscale" else 10)
             self.write_health_locked()
@@ -653,6 +743,8 @@ class GatewayRuntime:
                 names.append("cloudflared")
             if self.tailscale_configured:
                 names.append("tailscale")
+            if C.pinggy_enabled():
+                names.append("pinggy")
             for name in names:
                 proc = self.procs.get(name)
                 alive = proc is not None and proc.poll() is None
@@ -669,6 +761,21 @@ class GatewayRuntime:
                 initial = not comp.get("attempted")
                 if not initial and not reason:
                     reason = "component down"
+                if name == "pinggy" and proc is not None \
+                        and self._pinggy_exit_pid != proc.pid:
+                    # Relay exited (free session expired / network):
+                    # exponential backoff 10s..300s instead of hammering
+                    # Pinggy every supervisor tick. A long healthy run
+                    # resets the failure count in the reader.
+                    self._pinggy_exit_pid = proc.pid
+                    comp["alive"] = False
+                    comp["pid"] = None
+                    self.pinggy_failures += 1
+                    delay = min(300, 10 * (2 ** min(self.pinggy_failures - 1, 5)))
+                    self.next_retry[name] = time.time() + delay
+                    self.log(f"pinggy relay exited rc={proc.returncode}; "
+                             f"restart in {delay}s (failure #{self.pinggy_failures})")
+                    continue
                 if time.time() < self.next_retry.get(name, 0):
                     continue
                 self.ensure_component(name, initial=initial, reason=reason)
@@ -678,12 +785,16 @@ class GatewayRuntime:
             allowed = ["sshd", "cloudflared"]
             if self.tailscale_configured:
                 allowed.append("tailscale")
+            if C.pinggy_enabled():
+                allowed.append("pinggy")
             if component not in allowed:
                 return False, "unknown component"
             if component == "cloudflared" and not self.tunnel_configured:
                 return False, "cloudflared is not configured"
             if component == "tailscale" and not self.tailscale_configured:
                 return False, "tailscale relay is not configured"
+            if component == "pinggy" and not C.pinggy_enabled():
+                return False, "pinggy relay is disabled"
             prob = self.procs.get(component)
             if prob is None or prob.poll() is not None:
                 return False, "component is not running"
@@ -893,7 +1004,7 @@ class GatewayRuntime:
 
     def admin_processes(self) -> dict:
         procs = C.list_processes()
-        markers = ("sshd", "cloudflared", "gateway.py", "tailscaled")
+        markers = ("sshd", "cloudflared", "gateway.py", "tailscaled", "pinggy")
         for p in procs:
             hay = p["cmdline"] + " " + p["comm"]
             p["managed"] = any(m in hay for m in markers)
@@ -901,7 +1012,7 @@ class GatewayRuntime:
 
     def admin_logs(self, file_name: str, n: int) -> tuple[int, dict]:
         base = os.path.basename(file_name or "")
-        allowed = {"gateway.log", "sshd.log", "cloudflared.log", "tailscale.log", "quota.log"}
+        allowed = {"gateway.log", "sshd.log", "cloudflared.log", "tailscale.log", "pinggy.log", "quota.log"}
         if base not in allowed:
             return 400, {"ok": False, "error": "invalid log file"}
         path = os.path.join(C.log_dir(), base)
@@ -1040,6 +1151,7 @@ class GatewayRuntime:
                 "sshd": sshd_filtered[-400:],
                 "sshd_raw_lines": len(sshd_raw),
                 "cloudflared": tail(os.path.join(C.log_dir(), "cloudflared.log"), 40),
+                "pinggy": [mask_secret(ln, C.pinggy_token()) for ln in tail(os.path.join(C.log_dir(), "pinggy.log"), 40)],
                 "gateway": tail(os.path.join(C.log_dir(), "gateway.log"), 80),
             },
             "host_key_fingerprint": self.host_fingerprint,
@@ -1092,6 +1204,9 @@ class GatewayRuntime:
             checks = int(self.health.get("checks", 0))
             repairs = int(self.health.get("repairs", 0))
             interval = int(self.health.get("interval_sec", C.health_interval_sec()))
+            pg_proc = self.procs.get("pinggy")
+            pg_alive = pg_proc is not None and pg_proc.poll() is None
+            pg_comp = dict(self.health.get("components", {}).get("pinggy", {}) or {})
         port_open = check_tcp("127.0.0.1", SSH_PORT, 0.5) if sshd_alive else False
         t_ready, conns = tunnel_state(0.5) if cf_alive else (False, None)
         ok = bool(sshd_alive and port_open and cf_alive and t_ready and http_alive)
@@ -1099,6 +1214,10 @@ class GatewayRuntime:
             "ok": ok,
             "sshd": {"alive": sshd_alive, "port_open": port_open},
             "cloudflared": {"alive": cf_alive, "tunnel_ready": t_ready, "connections": conns},
+            "pinggy": {"alive": pg_alive, "enabled": C.pinggy_enabled(),
+                       "address": pg_comp.get("address"),
+                       "provider": pg_comp.get("provider") or "pinggy",
+                       "error": pg_comp.get("error")},
             "http": {"alive": http_alive},
             "interval_sec": interval,
             "checks": checks,
@@ -1171,7 +1290,7 @@ class GatewayRuntime:
             health = copy.deepcopy(self.health)
             net = copy.deepcopy(self.net)
             fp = self.host_fingerprint
-            for name in ("sshd", "cloudflared", "tailscale"):
+            for name in ("sshd", "cloudflared", "tailscale", "pinggy"):
                 proc = self.procs.get(name)
                 alive = proc is not None and proc.poll() is None
                 comp = health.get("components", {}).get(name, {})
@@ -1193,6 +1312,13 @@ class GatewayRuntime:
                 "tailnet_port": 2222,
             },
             "tsnet": C.tsnet_address(),
+            "pinggy": {
+                "enabled": C.pinggy_enabled(),
+                "alive": bool((health.get("components", {}).get("pinggy", {}) or {}).get("alive")),
+                "address": (health.get("components", {}).get("pinggy", {}) or {}).get("address"),
+                "provider": "pinggy",
+                "error": (health.get("components", {}).get("pinggy", {}) or {}).get("error"),
+            },
             "public_ssh": C.public_ssh_address(),
             "connect": C.connect_info("user"),
         }
@@ -1768,6 +1894,13 @@ def main() -> int:
         runtime.ensure_component("tailscale", initial=True)
     else:
         runtime.log("no Tailscale auth key (TS_AUTH_KEY/TAILSCALE_AUTHKEY); tailscaled off, cloudflared fallback only")
+    if C.pinggy_enabled():
+        runtime.log("Pinggy public TCP relay enabled (Termius host:port); "
+                    + ("token form" if C.pinggy_token() else "free form, address can change"))
+        runtime.ensure_component("pinggy", initial=True)
+    else:
+        C.clear_public_ssh()
+        runtime.log("PINGGY_ENABLED=0; public TCP relay off")
     try:
         runtime.quota_scan_once()
     except Exception as exc:

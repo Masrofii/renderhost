@@ -1194,12 +1194,17 @@ def tailscale_address() -> dict:
     return {}
 
 
+def public_ssh_path() -> str:
+    return os.path.join(state_dir(), "public_ssh.json")
+
+
 def public_ssh_address() -> dict:
     """Public raw-TCP SSH endpoint from the Pinggy relay
     (state/public_ssh.json: {host, port, provider, updated_at}). {} until
     the relay has an address. This is the plain-SSH Termius endpoint:
-    Funnel's public side is TLS, so plain SSH cannot use it directly."""
-    doc = read_json(os.path.join(state_dir(), "public_ssh.json"), {}) or {}
+    Funnel's public side is TLS/SNI-routed and its ts.net name does not
+    resolve publicly, so plain SSH cannot use it directly."""
+    doc = read_json(public_ssh_path(), {}) or {}
     host = str(doc.get("host") or "").strip()
     try:
         port = int(doc.get("port") or 0)
@@ -1212,25 +1217,117 @@ def public_ssh_address() -> dict:
             "updated_at": doc.get("updated_at")}
 
 
+def write_public_ssh(host: str, port: int, provider: str = "pinggy") -> dict:
+    """Atomically publish the relay endpoint connect_info() reads."""
+    doc = {"host": str(host).strip().rstrip("."), "port": int(port),
+           "provider": provider or "pinggy", "updated_at": iso_time()}
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", doc["host"]) \
+            or not (1 <= doc["port"] <= 65535):
+        raise ValueError(f"invalid public ssh endpoint {host!r}:{port!r}")
+    atomic_write_json(public_ssh_path(), doc, mode=0o644)
+    return doc
+
+
+def clear_public_ssh() -> None:
+    """Drop a stale relay endpoint (relay disconnected/restarting) so the
+    UI never shows a dead host:port as if it worked."""
+    try:
+        os.unlink(public_ssh_path())
+    except OSError:
+        pass
+
+
+def pinggy_enabled() -> bool:
+    """Public TCP relay is on by default; PINGGY_ENABLED=0 disables it."""
+    return os.environ.get("PINGGY_ENABLED", "").strip().lower() \
+        not in ("0", "false", "no", "off")
+
+
+def pinggy_token() -> str:
+    return os.environ.get("PINGGY_TOKEN", "").strip()
+
+
+def pinggy_args(token: str | None = None) -> list:
+    """ssh client args for the Pinggy TCP relay -> sshd 127.0.0.1:22.
+
+    Free:  ssh -p 443 -R0:127.0.0.1:22 tcp@free.pinggy.io
+    Token: ssh -p 443 -R0:127.0.0.1:22 <token>+tcp@pro.pinggy.io
+    The token rides in argv (Pinggy has no env/file form); callers must
+    mask it in every log line (see gateway.mask_secret)."""
+    tok = pinggy_token() if token is None else str(token).strip()
+    dest = f"{tok}+tcp@pro.pinggy.io" if tok else "tcp@free.pinggy.io"
+    return ["-p", "443",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "BatchMode=yes",
+            "-R0:127.0.0.1:22", dest]
+
+
+_PINGGY_TCP_RE = re.compile(
+    r"tcp://([A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]):(\d{1,5})\b")
+_PINGGY_HOST_RE = re.compile(
+    r"\b([A-Za-z0-9][A-Za-z0-9._-]*\.pinggy\.(?:link|io)):(\d{1,5})\b")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def parse_pinggy_address(text: str) -> dict | None:
+    """Extract the assigned public endpoint from Pinggy ssh output.
+
+    Handles tcp://<host>.a.free.pinggy.link:<port>, the pro variant,
+    bare <host>.pinggy.link:<port>, ANSI colour codes and surrounding
+    banner text. Returns {host, port, provider} or None. The relay's
+    own free.pinggy.io/pro.pinggy.io ssh endpoints are never returned."""
+    clean = _ANSI_RE.sub("", str(text or ""))
+    for rx in (_PINGGY_TCP_RE, _PINGGY_HOST_RE):
+        for m in rx.finditer(clean):
+            host = m.group(1).rstrip(".").lower()
+            port = int(m.group(2))
+            if host in ("free.pinggy.io", "pro.pinggy.io", "a.pinggy.io"):
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", host) \
+                    or not (1 <= port <= 65535):
+                continue
+            return {"host": host, "port": port, "provider": "pinggy"}
+    return None
+
+
 def connect_info(username: str = "user") -> dict:
-    """Ordered connect instructions: Termius first (public TCP relay when
-    present, else Funnel node :443, no Tailscale/cloudflared app on the
-    client), then tailnet :2222, cloudflared fallback last."""
+    """Ordered connect instructions: Termius first via the public TCP
+    relay (Pinggy) when it has an address — a real public host:port,
+    no Tailscale/cloudflared app on the client. Until then the Termius
+    slot honestly says the public endpoint is starting; the ts.net
+    Funnel name is NOT shown as working (it does not resolve publicly
+    and Funnel ingress is TLS/SNI-routed). Then tailnet :2222 (needs
+    the Tailscale app + same tailnet), cloudflared fallback last."""
     user = username or "user"
     ts = tailscale_address()
     node = ts.get("address") or f"{tailscale_hostname()}.<your-tailnet>.ts.net"
     funnel_port = int(ts.get("port") or tailscale_funnel_port())
     pub = public_ssh_address()
-    info = {
-        "termius": {
-            "host": pub.get("host") or node,
-            "port": int(pub.get("port") or funnel_port),
-            "username": user,
-            "auth": "SSH password or key",
-            "via": "public-tcp-relay" if pub else "tailscale-funnel",
-        },
-        "ssh": (f"ssh -p {pub['port']} {user}@{pub['host']}" if pub
-                else f"ssh -p {funnel_port} {user}@{node}"),
+    if pub:
+        note = ("Free relay address can change when it reconnects — "
+                "always copy the current host/port from here."
+                if not pinggy_token() else
+                "Public relay endpoint (Pinggy token).")
+        termius = {"host": pub["host"], "port": int(pub["port"]),
+                   "username": user, "auth": "SSH password or key",
+                   "via": "public-tcp-relay", "status": "ready",
+                   "note": note}
+        ssh_cmd = f"ssh -p {pub['port']} {user}@{pub['host']}"
+    else:
+        note = ("public endpoint starting… (Pinggy relay connecting; "
+                "refresh in a few seconds)" if pinggy_enabled() else
+                "public endpoint disabled (PINGGY_ENABLED=0); use the "
+                "tailnet or cloudflared fallback below")
+        termius = {"host": None, "port": None, "username": user,
+                   "auth": "SSH password or key", "via": "starting",
+                   "status": "starting", "note": note}
+        ssh_cmd = ""
+    return {
+        "termius": termius,
+        "ssh": ssh_cmd,
         "funnel": f"ssh -p {funnel_port} {user}@{node}",
         "tailscale": f"ssh -p 2222 {user}@{node}",
         "cloudflared": ('ssh -o ProxyCommand="cloudflared access ssh --hostname %h" '
@@ -1239,7 +1336,6 @@ def connect_info(username: str = "user") -> dict:
         "funnel_port": funnel_port,
         "public": pub,
     }
-    return info
 
 
 def collect_status_offline(username: str | None = None) -> dict:

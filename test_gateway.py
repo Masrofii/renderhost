@@ -347,7 +347,7 @@ def main() -> int:
     # homepage + admin page expose the flow
     home = gwweb.render_html(status)
     for needle in ("Get an account", 'action="/signup"', "Termius easy connect",
-                   "Port: 443", "ssh -p 443", "ssh -p 2222", "cloudflared",
+                   "public endpoint starting", "ssh -p 2222", "cloudflared",
                    "neofetch", "pip install --user"):
         check(f"home contains {needle!r}", needle in home)
     # tsnet direct-connect address: fqdn.txt -> homepage command
@@ -360,11 +360,13 @@ def main() -> int:
           C.tsnet_address() == {"address": "ssh-commandor.tail1234.ts.net", "port": 2222},
           str(C.tsnet_address()))
     ts_status = json.loads(json.dumps(status))
-    ts_status["relay"] = {"tsnet": C.tsnet_address()}
-    check("home shows real node, Termius 443 before tailnet 2222",
-          "Host: ssh-commandor.tail1234.ts.net" in gwweb.render_html(ts_status)
-          and gwweb.render_html(ts_status).index("ssh -p 443")
-              < gwweb.render_html(ts_status).index("ssh -p 2222"))
+    ts_status["relay"] = {"tsnet": C.tsnet_address(),
+                          "connect": C.connect_info("<username>")}
+    home_ts = gwweb.render_html(ts_status)
+    check("home: tailnet node shown, Termius not claimed as ts.net:443",
+          "ssh -p 2222 &lt;username&gt;@ssh-commandor.tail1234.ts.net" in home_ts
+          and "Host: ssh-commandor.tail1234.ts.net" not in home_ts
+          and "public endpoint starting" in home_ts)
     with open(os.path.join(tsdir, "fqdn.txt"), "w", encoding="utf-8") as f:
         f.write("evil host; rm -rf\n")
     check("tsnet_address rejects junk", C.tsnet_address() == {})
@@ -453,8 +455,8 @@ def main() -> int:
     check("panel: ssh-vps created via upsert with plan quota", code == 201
           and vps.get("status") == "active"
           and ssh_calls and ssh_calls[-1]["quota_mb"] == 1024
-          and vps["connect"]["termius"]["port"] == 443
-          and "ssh -p 443 alice@" in vps["connect"]["ssh"]
+          and vps["connect"]["termius"]["status"] == "starting"
+          and vps["connect"]["ssh"] == ""
           and "ssh -p 2222 alice@" in vps["connect"]["tailscale"]
           and "cloudflared" in vps["connect"]["cloudflared"], f"{code} {obj}")
     check("panel: ssh-vps invalid key rejected",
@@ -780,21 +782,45 @@ def main() -> int:
         with open(os.path.join(tsdir2, "fqdn.txt"), "w", encoding="utf-8") as f:
             f.write("ssh-commandor.tail6c5fad.ts.net\n")
         os.environ.pop("TSNET_DIR", None)
+        # No public relay yet: Termius slot must NOT claim ts.net:443
+        # works (it does not resolve publicly).
+        C.clear_public_ssh()
         info = C.connect_info("admin")
-        check("connect: Termius host/port 443 first",
-              info["termius"] == {"host": "ssh-commandor.tail6c5fad.ts.net",
-                                  "port": 443, "username": "admin",
-                                  "auth": "SSH password or key", "via": "tailscale-funnel"}
-              and info["ssh"] == "ssh -p 443 admin@ssh-commandor.tail6c5fad.ts.net"
+        check("connect: no relay = honest starting, not ts.net:443",
+              info["termius"]["host"] is None
+              and info["termius"]["status"] == "starting"
+              and "public endpoint starting" in info["termius"]["note"]
+              and info["ssh"] == ""
               and info["tailscale"] == "ssh -p 2222 admin@ssh-commandor.tail6c5fad.ts.net"
               and "cloudflared" in info["cloudflared"], str(info))
-        motd = gwweb.render_motd(status, user="admin")
-        check("motd: Termius 443 before tailnet/cloudflared, tools listed",
-              "Termius: Host" in motd and "Port 443" in motd
-              and motd.index("Port 443") < motd.index("ssh -p 2222")
+        # Public Pinggy relay present: Termius host/port first.
+        C.write_public_ssh("abc123.a.free.pinggy.link", 54321)
+        info = C.connect_info("admin")
+        check("connect: Termius relay host/port first",
+              info["termius"]["host"] == "abc123.a.free.pinggy.link"
+              and info["termius"]["port"] == 54321
+              and info["termius"]["via"] == "public-tcp-relay"
+              and info["termius"]["status"] == "ready"
+              and "can change" in info["termius"]["note"]
+              and info["ssh"] == "ssh -p 54321 admin@abc123.a.free.pinggy.link"
+              and info["tailscale"] == "ssh -p 2222 admin@ssh-commandor.tail6c5fad.ts.net"
+              and "cloudflared" in info["cloudflared"], str(info))
+        motd = gwweb.render_motd(C.collect_status_offline(username="admin"),
+                                 user="admin")
+        check("motd: Termius relay before tailnet/cloudflared, tools listed",
+              "Termius: Host abc123.a.free.pinggy.link" in motd
+              and "Port 54321" in motd
+              and motd.index("Port 54321") < motd.index("ssh -p 2222")
               < motd.index("Fallback:")
+              and "can change" in motd
               and "neofetch" in motd and "pip install --user" in motd
-              and "No apt/sudo" in motd, motd[-600:])
+              and "No apt/sudo" in motd, motd[-700:])
+        C.clear_public_ssh()
+        motd = gwweb.render_motd(C.collect_status_offline(username="admin"),
+                                 user="admin")
+        check("motd: starting state, no dead ts.net Termius host",
+              "public endpoint starting" in motd
+              and "Termius: Host ssh-commandor" not in motd, motd[-700:])
         dockerfile = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                        "Dockerfile"), encoding="utf-8").read()
         check("dockerfile: tailscale stage + binaries copied",
@@ -820,6 +846,100 @@ def main() -> int:
 
 
 
+
+    # ---- Pinggy public TCP relay: parser, state, args, masking, wiring ----
+    _saved_pg = {k: os.environ.get(k) for k in ("PINGGY_ENABLED", "PINGGY_TOKEN")}
+    try:
+        os.environ.pop("PINGGY_ENABLED", None)
+        os.environ.pop("PINGGY_TOKEN", None)
+        check("pinggy: enabled by default, token empty",
+              C.pinggy_enabled() and C.pinggy_token() == "")
+        os.environ["PINGGY_ENABLED"] = "0"
+        check("pinggy: PINGGY_ENABLED=0 disables", not C.pinggy_enabled())
+        check("connect: disabled relay note is honest",
+              "disabled" in C.connect_info("admin")["termius"]["note"])
+        os.environ.pop("PINGGY_ENABLED")
+        free_args = C.pinggy_args()
+        check("pinggy: free args form",
+              free_args[-2:] == ["-R0:127.0.0.1:22", "tcp@free.pinggy.io"]
+              and free_args[:2] == ["-p", "443"]
+              and "StrictHostKeyChecking=no" in free_args
+              and "ServerAliveInterval=30" in free_args
+              and "ExitOnForwardFailure=yes" in free_args, str(free_args))
+        tok_args = C.pinggy_args("sekret-token")
+        check("pinggy: token args form",
+              tok_args[-1] == "sekret-token+tcp@pro.pinggy.io", str(tok_args))
+        samples = [
+            ("tcp://abc123.a.free.pinggy.link:54321",
+             ("abc123.a.free.pinggy.link", 54321)),
+            ("You are not authenticated. tcp://xyz-9.a.pinggy.link:12345 ready",
+             ("xyz-9.a.pinggy.link", 12345)),
+            ("\x1b[32mtcp://prohost.a.pro.pinggy.link:22022\x1b[0m",
+             ("prohost.a.pro.pinggy.link", 22022)),
+            ("forwarding to rnod123.a.free.pinggy.link:40001 now",
+             ("rnod123.a.free.pinggy.link", 40001)),
+        ]
+        for text, want in samples:
+            got = C.parse_pinggy_address(text)
+            check(f"pinggy: parse {want[0]}:{want[1]}",
+                  got == {"host": want[0], "port": want[1],
+                          "provider": "pinggy"}, str(got))
+        check("pinggy: parser rejects noise + relay's own endpoint",
+              C.parse_pinggy_address("connecting to free.pinggy.io port 443") is None
+              and C.parse_pinggy_address("tcp://free.pinggy.io:443") is None
+              and C.parse_pinggy_address("") is None
+              and C.parse_pinggy_address("no address here") is None)
+        C.clear_public_ssh()
+        check("pinggy: state cleared = no public address",
+              C.public_ssh_address() == {})
+        doc = C.write_public_ssh("abc123.a.free.pinggy.link", 54321)
+        check("pinggy: state write/read roundtrip",
+              C.public_ssh_address()["host"] == "abc123.a.free.pinggy.link"
+              and C.public_ssh_address()["port"] == 54321
+              and doc["provider"] == "pinggy" and bool(doc["updated_at"]))
+        C.clear_public_ssh()
+        check("pinggy: state clear removes endpoint",
+              C.public_ssh_address() == {}
+              and not os.path.exists(C.public_ssh_path()))
+        import gateway as _G
+        check("pinggy: token masked in logs",
+              _G.mask_secret("ssh sekret-token+tcp@pro.pinggy.io x",
+                             "sekret-token") == "ssh ***+tcp@pro.pinggy.io x")
+        rt = _G.GatewayRuntime()
+        check("pinggy: component registered in runtime/health",
+              "pinggy" in rt.procs
+              and rt.health["components"]["pinggy"]["provider"] == "pinggy"
+              and rt.health["components"]["pinggy"]["enabled"] is True
+              and rt.health["components"]["pinggy"]["address"] is None)
+        lh = rt.live_health()
+        check("pinggy: live_health reports relay honestly",
+              lh["pinggy"] == {"alive": False, "enabled": True,
+                               "address": None, "provider": "pinggy",
+                               "error": None}, str(lh.get("pinggy")))
+        st = rt.build_status()
+        check("pinggy: status relay block present",
+              st["relay"]["pinggy"]["provider"] == "pinggy"
+              and st["relay"]["pinggy"]["alive"] is False
+              and st["relay"]["connect"]["termius"]["status"] == "starting")
+        dockerfile = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "Dockerfile"), encoding="utf-8").read()
+        check("dockerfile: openssh-client for pinggy relay",
+              "        openssh-client \\\n" in dockerfile)
+        gw_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "gateway.py"), encoding="utf-8").read()
+        check("pinggy: supervisor + reader + backoff wired",
+              'names.append("pinggy")' in gw_src
+              and "_pinggy_reader" in gw_src
+              and "parse_pinggy_address" in gw_src
+              and "clear_public_ssh" in gw_src
+              and "pinggy_failures" in gw_src)
+    finally:
+        C.clear_public_ssh()
+        for k, v in _saved_pg.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     # ---- SSH password login: validation, hash store, upsert, panel, sshd ----
     check("ssh pw: weak/short/common/username rejected",

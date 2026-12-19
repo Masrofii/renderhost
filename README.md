@@ -82,35 +82,41 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   (only `twofa_enabled`), logged, or shown again after setup. Set
   `PANEL_NAME` to change the issuer name shown in the authenticator app
   (default `SSH Gateway Panel`).
-- **Easy Termius connect (no client apps)**: `tailscale`/`tailscaled` are
-  baked into the image (official `tailscale/tailscale` stage) and supervised
-  by `gateway.py` in userspace mode, state persisted in
-  `/data/state/tailscale`. On every start it idempotently runs
-  `tailscale up --hostname=ssh-commandor` (auth key from `TS_AUTH_KEY` or
-  legacy `TAILSCALE_AUTHKEY` — either name, one key),
-  `tailscale serve --bg --yes --tcp=2222 tcp://127.0.0.1:22` (tailnet), and
-  `tailscale funnel --bg --yes --tcp=443 tcp://127.0.0.1:22` (public).
-  Connect order everywhere (homepage, panel, MOTD): **1. Termius** —
-  Host `ssh-commandor.<tailnet>.ts.net`, Port `443`, username + SSH
-  password or key
-  (`ssh -p 443 <user>@ssh-commandor.<tailnet>.ts.net`); **2. tailnet**
-  `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net`; **3. cloudflared**
-  fallback. The real node name is captured from `tailscale status --json`
-  into `state/tailscale/fqdn.txt` and shown on the homepage/panel/MOTD;
-  `/health` + `/api/status` report `tailscale.funnel/serve/error` honestly
-  (configured ≠ plain-SSH verified: Funnel's public ingress is TLS/SNI
-  routed, so a plain-SSH client may still be refused there — verify live
-  after deploy, keep the fallbacks until then).
-  **Admin toggle required once**: in the Tailscale admin console enable
-  MagicDNS + HTTPS certificates, and grant the `funnel` node attribute in
-  the tailnet policy (Access Controls), e.g.
-  `"nodeAttrs": [{"target": ["autogroup:member"], "attr": ["funnel"]}]`
-  (or target the node/tag). Without it the funnel command fails and the
-  error shows in health/logs. If the old tsnet node still exists, the new
-  tailscaled node may join as `ssh-commandor-1` (captured name is used) or
-  fail if the auth key was one-time/consumed — use a reusable auth key or
-  delete the old node in the admin console. The legacy tsnet sidecar is
-  **opt-in only** (`TSNET_ENABLED=1`) so only one node joins.
+- **Easy Termius connect (no client apps) — Pinggy public TCP relay**:
+  `gateway.py` supervises an `ssh` client (`openssh-client` in the image)
+  running `ssh -p 443 -R0:127.0.0.1:22 tcp@free.pinggy.io` (free) or
+  `ssh -p 443 -R0:127.0.0.1:22 <token>+tcp@pro.pinggy.io` when
+  `PINGGY_TOKEN` is set. Pinggy assigns a public `tcp://<host>:<port>`
+  endpoint; the gateway parses it, publishes it atomically to
+  `state/public_ssh.json`, and homepage/panel/MOTD show it as the
+  **Termius Host/Port** (username + SSH password or key, plain SSH, no
+  Tailscale/cloudflared app). On disconnect the endpoint is cleared (the
+  UI shows “public endpoint starting…” instead of a dead address) and
+  the supervisor restarts the relay with exponential backoff
+  (10 s → 300 s). `/health` + `/api/status` report
+  `pinggy.{alive,address,provider,error}`; the token is masked in logs.
+  `PINGGY_ENABLED=0` disables the relay.
+  **Free limits**: free Pinggy sessions are time-limited and the
+  assigned host/port **changes on reconnect** — customers must always
+  copy the current endpoint from the panel/homepage. For selling,
+  set `PINGGY_TOKEN` (paid Pinggy: persistent address/session) or use a
+  stable relay of your own (small public VPS running frp, or Cloudflare
+  Spectrum) and point it at sshd :22.
+  Connect order everywhere: **1. Termius** via the public relay
+  host:port; **2. tailnet** `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net`
+  (Tailscale app + same tailnet); **3. cloudflared** fallback.
+- **Tailscale (tailnet access, optional)**: `tailscale`/`tailscaled` are
+  baked into the image and supervised in userspace mode, state in
+  `/data/state/tailscale`; on every start it idempotently runs
+  `tailscale up --hostname=ssh-commandor` (auth key `TS_AUTH_KEY` or
+  legacy `TAILSCALE_AUTHKEY`), `serve --tcp=2222` (tailnet) and
+  `funnel --tcp=443` (public). Note the Funnel `*.ts.net:443` name does
+  **not** resolve publicly and Funnel ingress is TLS/SNI-routed, so it
+  is not the Termius endpoint — the Pinggy relay above is. Funnel still
+  needs MagicDNS + HTTPS certs + the `funnel` node attribute in the
+  Tailscale admin console; a one-time/consumed auth key makes
+  `tailscale up` fail (error in health/logs) — use a reusable key.
+  The legacy tsnet sidecar is **opt-in only** (`TSNET_ENABLED=1`).
 - **VPS tools preinstalled** (SSH users are non-root — no `apt`/`sudo`
   inside): `neofetch git curl wget nano vim-tiny htop zip unzip
   python3 python3-pip nodejs npm`. Install your own with
@@ -131,6 +137,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `TAILSCALE_AUTHKEY` | optional | Legacy alias for the same key — either name works, `TS_AUTH_KEY` wins if both set |
 | `TAILSCALE_HOSTNAME` | no | Node hostname (default `ssh-commandor`) |
 | `TAILSCALE_FUNNEL_PORT` | no | Public Funnel TCP port: 443 (default), 8443 or 10000 only |
+| `PINGGY_ENABLED` | no | Public TCP relay (Termius host:port) is on by default; `0` disables it |
+| `PINGGY_TOKEN` | optional | Pinggy paid token for a persistent public endpoint (`<token>+tcp@pro.pinggy.io`); masked in logs. Without it the free relay address changes on reconnect |
 | `TSNET_ENABLED` | no | `1` re-enables the legacy tsnet sidecar instead of tailscaled (one node only; then leave the auth key for the sidecar and expect tailnet :2222 only, no Funnel) |
 | `HEALTH_INTERVAL_SEC` | no | Deep health check interval (default 60) |
 | `GATEWAY_QUOTA_CHECK_INTERVAL_SEC` | no | Quota scan interval (default 2) |
@@ -138,7 +146,7 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 
 ## Files
 
-- `gateway.py` — orchestrator, HTTP server, supervisor, deep health check, quota monitor, admin API, tailscale relay
+- `gateway.py` — orchestrator, HTTP server, supervisor, deep health check, quota monitor, admin API, Pinggy public relay + tailscale relay
 - `gwcommon.py` — config, quota helpers, stats, DNS/network info, offline status, admin guards
 - `gwweb.py` — SSH MOTD renderer, landing/status page, hosted admin manager page
 - `gwpanel.py` — sellable panel: accounts/sessions, plans, bot process manager + watchdog, file manager, SSH-VPS provisioning, landing/dashboard rendering

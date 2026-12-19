@@ -206,9 +206,14 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
             or C.connect_info(cur or "user"))
     term = conn.get("termius") or {}
     out.append(paint("0;36", "  Connect easy (Termius, no Tailscale/cloudflared app):"))
-    out.append(f"    Termius: Host {term.get('host')}  Port {term.get('port')}  "
-               f"Username {cur or 'user'}  Auth: SSH password or key")
-    out.append(f"    ssh -p {term.get('port')} {cur or 'user'}@{term.get('host')}")
+    if term.get("host") and term.get("port"):
+        out.append(f"    Termius: Host {term.get('host')}  Port {term.get('port')}  "
+                   f"Username {cur or 'user'}  Auth: SSH password or key")
+        out.append(f"    {conn.get('ssh')}")
+        if term.get("note"):
+            out.append(f"    Note: {term.get('note')}")
+    else:
+        out.append(f"    Termius: {term.get('note') or 'public endpoint starting…'}")
     out.append(f"    On your tailnet: {conn.get('tailscale')}")
     out.append(f"    Fallback: {conn.get('cloudflared')}")
     out.append("  Tools preinstalled: neofetch git curl wget nano vim htop zip unzip python3 pip node npm")
@@ -255,6 +260,13 @@ def render_html(status: dict) -> str:
             or C.connect_info("<username>"))
     term = conn.get("termius") or {}
     ts_host = conn.get("node") or "ssh-commandor.<your-tailnet>.ts.net"
+    if term.get("host") and term.get("port"):
+        termius_block = (f"Host: {_esc(term.get('host'))}\nPort: {_esc(term.get('port'))}\n"
+                         "Username: &lt;username&gt;\nAuth: SSH password or key")
+        termius_note = _esc(term.get("note") or "")
+    else:
+        termius_block = _esc(term.get("note") or "public endpoint starting…")
+        termius_note = "The public Termius endpoint appears here once the relay connects."
 
     user_cards = []
     for u in users:
@@ -323,10 +335,8 @@ def render_html(status: dict) -> str:
         <strong style="color:var(--txt)">1. Termius easy connect (recommended):</strong>
         no Tailscale app, no cloudflared on your PC/phone. Add a host in Termius:
       </div>
-      <pre class="cmd">Host: {_esc(term.get('host'))}
-Port: {_esc(term.get('port'))}
-Username: &lt;username&gt;
-Auth: SSH password or key</pre>
+      <pre class="cmd">{termius_block}</pre>
+      <div style="font-size:12px;color:var(--muted);line-height:1.6">{termius_note}</div>
       <pre class="cmd" id="sshcmd">{_esc(conn.get('ssh'))}</pre>
       <button class="copy" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('sshcmd').innerText);this.innerText='Copied ✓';setTimeout(()=>this.innerText='Copy command',1400)">Copy command</button>
       <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
@@ -516,13 +526,16 @@ function renderStatus(s){
     "</div>";
   var net=s.network||{};
   var relay=s.relay||{}, tsr=relay.tailscale||{}, connInfo=relay.connect||{};
-  var term=connInfo.termius||{};
+  var term=connInfo.termius||{}, pg=relay.pinggy||{};
   var conn="";
   conn+="<span class='lbl'>1. Termius easy connect (no Tailscale/cloudflared app)</span>"+
-    (tsr.funnel?"<span class='tag ok'>funnel configured</span> ":"<span class='tag'>funnel not confirmed</span> ")+
-    (tsr.error?"<span class='tag bad'>"+esc(tsr.error)+"</span>":"")+
-    "<pre class='cmd'>Host: "+esc(term.host||tsr.address||"(node pending)")+"\nPort: "+esc(term.port||tsr.funnel_port||443)+"\nUsername: &lt;username&gt;\nAuth: SSH password or key</pre>"+
-    "<pre class='cmd' id='cmd1'>"+esc(connInfo.ssh||("ssh -p 443 user@"+(tsr.address||"")))+"</pre>";
+    (term.host?"<span class='tag ok'>public relay ready</span> ":"<span class='tag'>public endpoint starting…</span> ")+
+    (pg.error?"<span class='tag bad'>"+esc(pg.error)+"</span>":"")+
+    (term.host
+      ? "<pre class='cmd'>Host: "+esc(term.host)+"\nPort: "+esc(term.port)+"\nUsername: &lt;username&gt;\nAuth: SSH password or key</pre>"+
+        "<pre class='cmd' id='cmd1'>"+esc(connInfo.ssh||"")+"</pre>"
+      : "<pre class='cmd'>"+esc(term.note||"public endpoint starting…")+"</pre>")+
+    (term.note?"<div class='sub'>"+esc(term.note)+"</div>":"");
   conn+="<span class='lbl'>2. On your tailnet</span><pre class='cmd'>"+esc(connInfo.tailscale||"")+"</pre>";
   conn+="<span class='lbl'>3. Cloudflare fallback (needs cloudflared on client)</span>"+
     "<pre class='cmd'>"+esc(connInfo.cloudflared||"")+"</pre>"+

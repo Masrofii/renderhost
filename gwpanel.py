@@ -578,7 +578,7 @@ class Panel:
         if server.get("type") == "bot":
             out["usage_bytes"] = C.directory_usage(self.workspace(server))
         if server.get("type") == "ssh-vps":
-            # Termius :443 first, tailnet :2222, cloudflared fallback last.
+            # Termius via public Pinggy relay first, tailnet :2222, cloudflared last.
             out["connect"] = C.connect_info(server["owner"])
             entry = C.merged_users_config().get(server["owner"], {})
             out["password_login"] = bool(entry.get("password_login"))
@@ -1466,9 +1466,12 @@ function renderServers(){
         "<div style='margin-top:8px'><button class='btn' onclick=\"saveSettings('"+s.id+"')\">Save command & env</button></div>";
     }else{
       var t=s.connect.termius||{};
+      var termBlock=(t.host&&t.port)
+        ? "Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+"\nAuth: "+esc(t.auth||"SSH password or key")+"\n\n"+esc(s.connect.ssh)
+        : esc(t.note||"public endpoint starting…");
       html+="<div class='sub'><b>Termius easy connect</b> — no Tailscale/cloudflared app:</div>"+
-        "<pre>Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+"\nAuth: "+esc(t.auth||"SSH password or key")+"\n\n"+
-        esc(s.connect.ssh)+"\nTailnet: "+esc(s.connect.tailscale)+"\nFallback: "+esc(s.connect.cloudflared)+"</pre>"+
+        "<pre>"+termBlock+"\nTailnet: "+esc(s.connect.tailscale)+"\nFallback: "+esc(s.connect.cloudflared)+"</pre>"+
+        (t.note?"<div class='sub'>"+esc(t.note)+"</div>":"")+
         "<div class='sub'>Password login: <b>"+(s.password_login?"ON — Termius username + password works":"OFF (key only)")+"</b></div>"+
         "<label>SSH password (min 12 chars; leave empty to keep current)</label>"+
         "<input class='inp' type='password' id='pw-"+s.id+"' autocomplete='new-password' placeholder='new SSH password'>"+
