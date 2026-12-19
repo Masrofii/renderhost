@@ -1658,7 +1658,7 @@ def render_landing_section() -> str:
             f"<div class='card' style='margin-top:0'><h2>{_esc(spec['label'])} VPS</h2>"
             f"<div class='price' style='font-size:28px;font-weight:800'>${spec['price_usd']}"
             f"<span class='sub'>/30 days</span></div><div class='sub'>{_esc(spec['cpu'])} · "
-            f"{spec['ram_mb']} MB RAM<br>Disk 5/10/25 GB · your own dedicated instance<br>"
+            f"{spec['ram_mb']} MB RAM<br>Disk 5-500 GB · your own dedicated instance<br>"
             f"SSH password or key · Termius endpoint</div>"
             f"<div style='margin-top:12px'><a class='btn pr' href='/panel'>Buy {_esc(spec['label'])}</a></div></div>")
     return f"""

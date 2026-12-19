@@ -31,8 +31,28 @@ DEFAULT_CATALOG = {
                  "price_usd": 95, "render_cost_usd": 85},
     "pro_plus": {"label": "Pro Plus", "cpu": "4 CPU",   "ram_mb": 8192,
                  "price_usd": 190, "render_cost_usd": 175},
+    "2c-8g":    {"label": "Pro RAM",  "cpu": "2 CPU",   "ram_mb": 8192,
+                 "price_usd": 155, "render_cost_usd": 135},
+    "2c-16g":   {"label": "Max RAM",  "cpu": "2 CPU",   "ram_mb": 16384,
+                 "price_usd": 230, "render_cost_usd": 200},
+    "pro_max":  {"label": "Pro Max",  "cpu": "4 CPU",   "ram_mb": 16384,
+                 "price_usd": 260, "render_cost_usd": 225},
+    "8c-16g":   {"label": "Ultra CPU", "cpu": "8 CPU",  "ram_mb": 16384,
+                 "price_usd": 350, "render_cost_usd": 300},
+    "4c-32g":   {"label": "Ultra RAM", "cpu": "4 CPU",  "ram_mb": 32768,
+                 "price_usd": 400, "render_cost_usd": 350},
+    "pro_ultra": {"label": "Pro Ultra", "cpu": "8 CPU", "ram_mb": 32768,
+                 "price_usd": 520, "render_cost_usd": 450},
+    "12c-24g":  {"label": "Titan CPU", "cpu": "12 CPU", "ram_mb": 24576,
+                 "price_usd": 520, "render_cost_usd": 450},
+    "12c-48g":  {"label": "Titan",     "cpu": "12 CPU", "ram_mb": 49152,
+                 "price_usd": 920, "render_cost_usd": 800},
+    "8c-64g":   {"label": "Colossus RAM", "cpu": "8 CPU", "ram_mb": 65536,
+                 "price_usd": 1150, "render_cost_usd": 1000},
+    "12c-96g":  {"label": "COLOSSUS MAX", "cpu": "12 CPU", "ram_mb": 98304,
+                 "price_usd": 1750, "render_cost_usd": 1500},
 }
-DISK_CHOICES_GB = (5, 10, 25)
+DISK_CHOICES_GB = (5, 10, 25, 50, 100, 250, 500)
 DISK_COST_PER_GB_USD = 0.25  # approx Render persistent-disk pricing
 RENDER_API_BASE = "https://api.render.com/v1"
 # Statuses that count against the 1-dedicated-VPS-per-customer guard.
