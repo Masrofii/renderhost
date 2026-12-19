@@ -1434,6 +1434,29 @@ function enable2fa(){
     refresh();
   });
 }
+function downloadRecoveryCodes(){
+  var codes=$("twofaRecoveryCodes").textContent.trim();
+  if(!codes){msg("no recovery codes to download");return;}
+  var user=(ME&&ME.username)||"panel";
+  var text="SSH Gateway Panel — 2FA recovery codes\nAccount: "+user+
+    "\nSaved: "+new Date().toISOString()+
+    "\nEach code works one time if you lose your authenticator. Keep this file safe.\n\n"+codes+"\n";
+  var blob=new Blob([text],{type:"text/plain"});
+  var a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);
+  a.download="recovery-codes-"+user+".txt";
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(function(){URL.revokeObjectURL(a.href);},1000);
+  msg("recovery codes downloaded — keep the file safe",true);
+}
+function copyRecoveryCodes(){
+  var codes=$("twofaRecoveryCodes").textContent.trim();
+  if(!codes){msg("no recovery codes to copy");return;}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(codes).then(function(){msg("recovery codes copied",true);},
+      function(){msg("copy failed — use Download instead");});
+  }else msg("copy unavailable — use Download instead");
+}
 function disable2fa(){
   if(!confirm("Disable 2FA? You will be logged out everywhere."))return;
   api("/panel/api/2fa/disable","POST",
@@ -1545,6 +1568,9 @@ def render_dashboard() -> str:
   <div class="sub"><b>Recovery codes — save them now, shown once.</b>
   Each code works one time if you lose your authenticator.</div>
   <pre id="twofaRecoveryCodes" class="mono"></pre>
+  <div class="row" style="justify-content:flex-start;margin-top:10px">
+  <button class="btn pr" onclick="downloadRecoveryCodes()">⬇ Download recovery codes (.txt)</button>
+  <button class="btn" onclick="copyRecoveryCodes()">Copy codes</button></div>
 </div>
 <div id="twofaDisableWrap" style="display:none;margin-top:14px">
   <label>Password</label>
