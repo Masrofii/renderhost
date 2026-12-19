@@ -571,6 +571,7 @@ class Panel:
                 "role": "owner" if owner else "user",
                 "is_owner": owner,
                 "suspended": bool(user.get("suspended")),
+                "created_by": user.get("created_by"),
                 "twofa_enabled": bool(self._twofa(user).get("enabled")),
                 "limits": limits,
                 "servers_used": len(self._user_servers(data, name)),
@@ -1199,6 +1200,8 @@ class Panel:
             "password_login": bool(order.get("password_hash")),
             "has_pubkey": bool(order.get("pubkeys")),
             "created_at": order.get("created_at"),
+            "assigned_by": order.get("assigned_by"),
+            "note": order.get("note") or None,
             "expires_at": order.get("expires_at"),
             "error": order.get("error") or None,
             "payment_info": payment_info()
@@ -1244,7 +1247,16 @@ class Panel:
                     f"plan={order['plan']} service={order['render_service_id']}")
         return 201, {"ok": True, "order": self.public_vps_order(order)}
 
-    def buy_vps(self, name: str, payload: dict) -> tuple[int, dict]:
+    def buy_vps(self, name: str, payload: dict, *,
+                admin_assign: bool = False,
+                actor: str | None = None) -> tuple[int, dict]:
+        """Customer buy (default) or owner/admin assign to `name`.
+
+        Admin assign bypasses the 1-per-customer guard and buy rate limit,
+        always attempts provisioning (Render configured -> create service,
+        otherwise awaiting_setup; VPS_AUTO_PROVISION only gates customer
+        buys), and records price 0/comp unless a price is given."""
+
         plan = str(payload.get("plan") or "").strip().lower()
         catalog = R.catalog()
         if plan not in catalog:
@@ -1280,7 +1292,23 @@ class Panel:
             err = C.validate_ssh_password(password, ssh_user)
             if err:
                 return 400, {"ok": False, "error": err}
-        if self._rate_limited(f"vps:{name}"):
+        # Price: catalog sell price for buys; owner assign is comp (0)
+        # unless comp=false / an explicit price_usd is given.
+        price_usd = catalog[plan]["price_usd"]
+        note = str(payload.get("note") or "").strip()[:200] or None
+        if admin_assign:
+            if payload.get("price_usd") is not None:
+                try:
+                    price_usd = float(payload["price_usd"])
+                except (TypeError, ValueError):
+                    return 400, {"ok": False, "error": "price_usd must be a number"}
+                if not 0 <= price_usd <= 100000:
+                    return 400, {"ok": False, "error": "price_usd out of range"}
+                price_usd = int(price_usd) if price_usd == int(price_usd) else price_usd
+            elif payload.get("comp", True):
+                price_usd = 0
+                note = note or "comp — assigned by owner"
+        if not admin_assign and self._rate_limited(f"vps:{name}"):
             return 429, {"ok": False, "error": "too many buy attempts, try again later"}
         generated = None
         with self.lock:
@@ -1288,13 +1316,13 @@ class Panel:
             user = data["users"].get(name)
             if not user:
                 return 404, {"ok": False, "error": "user not found"}
-            if user.get("suspended"):
+            if user.get("suspended") and not admin_assign:
                 return 403, {"ok": False, "error": "account suspended"}
             owner = is_owner_name(name, user)
             active = [o for o in data["vps_orders"].values()
                       if o.get("user") == name
                       and o.get("status") in R.ACTIVE_STATUSES]
-            if active and not owner:
+            if active and not owner and not admin_assign:
                 return 409, {"ok": False, "error":
                              "you already have a dedicated VPS (max 1 per customer)"}
             if generate:
@@ -1304,7 +1332,9 @@ class Panel:
             order = {
                 "id": secrets.token_hex(6), "user": name,
                 "ssh_username": ssh_user, "plan": plan, "disk_gb": disk_gb,
-                "price_usd": catalog[plan]["price_usd"],
+                "price_usd": price_usd,
+                "assigned_by": (actor or "admin-token") if admin_assign else None,
+                "note": note if admin_assign else None,
                 "status": "pending_payment", "pubkeys": keys,
                 # Hash only (0600 panel.json); plaintext never stored.
                 "password_hash": C.hash_ssh_password(password) if password else "",
@@ -1313,20 +1343,38 @@ class Panel:
                 "created_at": C.iso_time(now), "expires_at": now + 30 * 86400,
             }
             data["vps_orders"][order["id"]] = order
-            if R.auto_provision():
+            if admin_assign or R.auto_provision():
                 code, obj = self._provision_order_locked(data, order)
             else:
                 code, obj = 201, {"ok": True,
                                   "order": self.public_vps_order(order)}
+            if admin_assign and obj.get("order"):
+                obj["order"] = self.public_vps_order(order, admin=True)
             self._save(data)
-        self._note_attempt(f"vps:{name}")
-        self.logger(f"VPS buy user={name} plan={plan} disk={disk_gb}GB "
-                    f"status={order['status']} auto={R.auto_provision()}")
-        if generated and obj.get("ok"):
-            obj["generated_password"] = generated  # shown once
-        elif generated and order["status"] == "awaiting_setup":
+        if not admin_assign:
+            self._note_attempt(f"vps:{name}")
+        self.logger(f"VPS {'assign' if admin_assign else 'buy'} user={name} "
+                    f"plan={plan} disk={disk_gb}GB status={order['status']} "
+                    f"actor={actor or '-'}")
+        if generated:
+            # Shown once whenever the order was recorded (live, pending,
+            # awaiting setup or failed) so it is never lost.
             obj["generated_password"] = generated
         return code, obj
+
+    def admin_assign_vps(self, payload: dict,
+                         actor: str | None = None) -> tuple[int, dict]:
+        """Owner/admin assigns a dedicated VPS to an existing panel user
+        without the buy flow. Bypasses the 1-per-customer guard; comp
+        price 0 by default (comp=false or price_usd to record a price)."""
+        target = str(payload.get("username") or payload.get("user")
+                     or "").strip().lower()
+        if not target:
+            return 400, {"ok": False, "error": "username is required"}
+        with self.lock:
+            if target not in self._load()["users"]:
+                return 404, {"ok": False, "error": "user not found"}
+        return self.buy_vps(target, payload, admin_assign=True, actor=actor)
 
     def list_vps_orders(self, name: str) -> list[dict]:
         with self.lock:
@@ -1482,6 +1530,98 @@ class Panel:
             return {"ok": True, "servers": [self.public_server(s)
                                            for s in data["servers"].values()]}
 
+    @staticmethod
+    def _plan_expiry(payload: dict, plan: str) -> tuple[float | None, str | None]:
+        """(plan_expires, error) from days/expiry fields for a paid plan."""
+        if plan in ("free", "owner"):
+            return None, None
+        if payload.get("expires") is not None:
+            try:
+                return float(payload["expires"]), None
+            except (TypeError, ValueError):
+                return None, "expires must be a unix timestamp"
+        try:
+            days = float(payload.get("days") or 30)
+        except (TypeError, ValueError):
+            return None, "days must be a number"
+        if days <= 0 or days > 3650:
+            return None, "days must be between 1 and 3650"
+        return time.time() + days * 86400, None
+
+    def admin_create_user(self, payload: dict, actor: str | None = None,
+                          via_token: bool = False) -> tuple[int, dict]:
+        """Owner/admin creates a panel user and assigns their plan.
+
+        Password: set (min 8) or generate_password (also the default when
+        no password is given) — generated password returned once, only the
+        pbkdf2 hash is stored. 2FA starts off; the user enables it.
+        plan='owner' creates another owner and is allowed ONLY for a
+        logged-in owner session (actor), never via the admin token, and
+        needs confirm=true. With PANEL_OWNER_USERNAMES set, the new owner
+        must also be listed there (env wins) or creation is refused."""
+        name = str(payload.get("username") or payload.get("name")
+                   or "").strip().lower()
+        plan = str(payload.get("plan") or "free").strip().lower()
+        if not C.valid_username(name):
+            return 400, {"ok": False, "error":
+                         "invalid username (lowercase a-z0-9_- , no reserved names)"}
+        if plan != "owner" and plan not in PLANS:
+            return 400, {"ok": False, "error": "unknown plan"}
+        password = payload.get("password")
+        generate = bool(payload.get("generate_password")) or not password
+        if password is not None and not isinstance(password, str):
+            return 400, {"ok": False, "error": "password must be a string"}
+        if password and payload.get("generate_password"):
+            return 400, {"ok": False,
+                         "error": "provide password or generate_password, not both"}
+        if password and not 8 <= len(password) <= 128:
+            return 400, {"ok": False,
+                         "error": "password must be 8-128 characters"}
+        expires, err = self._plan_expiry(payload, plan)
+        if err:
+            return 400, {"ok": False, "error": err}
+        with self.lock:
+            data = self._load()
+            if name in data["users"]:
+                return 409, {"ok": False, "error": "username already taken"}
+            if len(data["users"]) >= 500:
+                return 429, {"ok": False, "error": "panel is full"}
+            role = "user"
+            if plan == "owner":
+                if via_token or not actor or not self.is_owner(actor, data):
+                    return 403, {"ok": False, "error":
+                                 "only a logged-in owner can create another owner "
+                                 "(admin token cannot)"}
+                if payload.get("confirm") is not True \
+                        and payload.get("confirm_owner") is not True:
+                    return 400, {"ok": False, "error":
+                                 "confirm=true is required to create an owner"}
+                env_owners = owner_usernames_env()
+                if env_owners is not None and name not in env_owners:
+                    return 409, {"ok": False, "error":
+                                 "PANEL_OWNER_USERNAMES is set and does not list "
+                                 f"'{name}' — add them there first (env wins)"}
+                role = "owner"
+            generated = None
+            if generate:
+                generated = C.generate_ssh_password()
+                password = generated
+            data["users"][name] = {
+                "pw": hash_password(password),
+                "plan": "free" if plan == "owner" else plan,
+                "plan_expires": expires, "suspended": False, "role": role,
+                "created_at": C.iso_time(),
+                "created_by": actor or "admin-token",
+            }
+            self._save(data)
+            pub = self.public_user(name, data)
+        self.logger(f"PANEL admin create user={name} plan={plan} role={role} "
+                    f"by={actor or 'admin-token'}")
+        obj = {"ok": True, "user": pub}
+        if generated:
+            obj["generated_password"] = generated  # shown once
+        return 201, obj
+
     def admin_set_plan(self, payload: dict) -> tuple[int, dict]:
         name = str(payload.get("username") or payload.get("name") or "").strip().lower()
         plan = str(payload.get("plan") or "").strip().lower()
@@ -1495,20 +1635,11 @@ class Panel:
             if is_owner_name(name, user):
                 return 409, {"ok": False, "error":
                              "owner already has the unlimited Owner plan; plan cannot be set"}
+            expires, err = self._plan_expiry(payload, plan)
+            if err:
+                return 400, {"ok": False, "error": err}
             user["plan"] = plan
-            if plan == "free":
-                user["plan_expires"] = None
-            elif payload.get("expires") is not None:
-                try:
-                    user["plan_expires"] = float(payload["expires"])
-                except (TypeError, ValueError):
-                    return 400, {"ok": False, "error": "expires must be a unix timestamp"}
-            else:
-                try:
-                    days = float(payload.get("days") or 30)
-                except (TypeError, ValueError):
-                    return 400, {"ok": False, "error": "days must be a number"}
-                user["plan_expires"] = time.time() + max(1.0, days) * 86400
+            user["plan_expires"] = expires
             self._save(data)
             # keep the SSH quota in step with the new plan
             if self.ssh_upsert is not None and name in C.read_users_file():

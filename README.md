@@ -95,7 +95,18 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   cannot be suspended, plan-set or deleted from the admin UI/API; a
   suspended owner still cannot log in. Cookie-authenticated admin
   mutations require the `X-Panel-Request: 1` CSRF header; non-owner panel
-  users get 403 on all admin APIs.
+  users get 403 on all admin APIs. The owner can do everything from
+  `/admin`: **Create panel user** (username, set or generated password
+  shown once with copy/download, assign plan free/starter/premium/plus +
+  days — the customer just logs in and enables 2FA themselves; created-by
+  is recorded), **Assign plan** per user (plan + days → Apply), and
+  **Assign dedicated VPS** to any user without the buy flow (specs/disk,
+  SSH password or key, comp $0 by default, bypasses the 1-per-customer
+  limit, provisions immediately or lands in `awaiting_setup`). Creating
+  another **owner** (`plan: "owner"`) is owner-session-only — the admin
+  token cannot — needs `confirm: true`, and with
+  `PANEL_OWNER_USERNAMES` set the new owner must be listed there first
+  (env wins).
 - **Panel 2FA (authenticator TOTP)**: in the dashboard under
   **Security · Two-factor authentication**, click **Set up 2FA**, scan the
   QR code (rendered locally with `python3-qrcode`; the secret never goes to
@@ -159,7 +170,7 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | --- | --- | --- |
 | `TUNNEL_TOKEN` | yes | Cloudflare Tunnel token for the gateway tunnel |
 | `GATEWAY_USERS` | yes | JSON: `{"admin":{"pubkeys":["ssh-ed25519 AAAA..."],"quota_mb":128}}` |
-| `GATEWAY_ADMIN_TOKEN` | optional | Fallback admin credential (`X-Admin-Token` header) for the admin API + `/admin` actions. A logged-in panel owner needs no token. Covers `GET/POST/DELETE /admin/users`, signup requests, `GET /admin/logs`, `POST /admin/repair`, `GET /admin/diagnostics`, panel admin `GET /admin/panel/users|servers`, `POST /admin/panel/users/plan|suspend|reset-2fa|delete`, `POST /admin/panel/servers/<id>/stop|delete` |
+| `GATEWAY_ADMIN_TOKEN` | optional | Fallback admin credential (`X-Admin-Token` header) for the admin API + `/admin` actions. A logged-in panel owner needs no token. Covers `GET/POST/DELETE /admin/users`, signup requests, `GET /admin/logs`, `POST /admin/repair`, `GET /admin/diagnostics`, panel admin `GET /admin/panel/users|servers|vps-orders`, `POST /admin/panel/users/create|plan|suspend|reset-2fa|delete`, `POST /admin/panel/vps/assign`, `POST /admin/panel/servers/<id>/stop|delete` (token cannot create an owner — owner session only) |
 | `PANEL_OWNER_USERNAMES` | optional (recommended) | Comma-separated panel usernames that are owners (unlimited Owner plan + full admin control via panel login). When set, env wins over the first-registered bootstrap owner. Set it to lock/revoke ownership |
 | `PANEL_PAYMENT_INFO` | optional | Payment instructions shown on pricing/dashboard (e.g. crypto address + contact). Paid plans stay manual: customer pays, admin sets the plan in `/admin` |
 | `PANEL_NAME` | optional | Issuer name for panel 2FA authenticator entries (default `SSH Gateway Panel`) |
@@ -206,8 +217,12 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   (dedicated VPS; `GET /panel/api/me` also returns `vps_orders` + catalog);
   admin (owner session or `X-Admin-Token`; cookie mutations need
   `X-Panel-Request: 1`): `GET /admin/panel/users|servers|vps-orders`,
+  `POST /admin/panel/users/create` (create user + assign plan; generated
+  password shown once; `plan: "owner"` is owner-session-only + confirm),
   `POST /admin/panel/users/plan|suspend|reset-2fa|delete` (delete needs
   `confirm: true`), `POST /admin/panel/servers/<id>/stop|delete`,
+  `POST /admin/panel/vps/assign` (assign dedicated VPS to a user, comp by
+  default, bypasses 1-per-customer),
   `POST /admin/panel/vps/<id>/approve|refresh|suspend|resume|delete`
   (delete needs `confirm: true`)
 - Existing routes unchanged: `/health`, `/api/status`, `POST /signup`,

@@ -1467,22 +1467,32 @@ class GatewayHandler(BaseHTTPRequestHandler):
         Non-owner panel users -> 403. No owner session and
         GATEWAY_ADMIN_TOKEN unset -> 404 (hide the endpoints), bad token -> 403.
         """
+        return self._admin_actor()[0]
+
+    def _admin_actor(self) -> tuple[int | None, str | None, bool]:
+        """(error_code, owner_username, via_token). error_code None means
+        authorized. A valid owner session wins over the token so actions
+        reserved for owners (e.g. creating another owner) work from the
+        admin UI even when a token is also saved in the browser; a valid
+        token still authorizes when there is no owner session."""
         expected = os.environ.get("GATEWAY_ADMIN_TOKEN", "")
         got = self.headers.get("X-Admin-Token", "")
-        if expected and got and hmac.compare_digest(
-                got.encode("utf-8"), expected.encode("utf-8")):
-            return None
+        token_ok = bool(expected and got and hmac.compare_digest(
+            got.encode("utf-8"), expected.encode("utf-8")))
         name = self._panel_user()
+        if name and self.server.runtime.panel.is_owner(name):
+            if getattr(self, "command", "GET") in ("POST", "DELETE", "PUT", "PATCH") \
+                    and self.headers.get("X-Panel-Request") != "1":
+                # CSRF header missing: token auth (not cookie) may still pass.
+                return (None, None, True) if token_ok else (403, None, False)
+            return None, name, False
+        if token_ok:
+            return None, None, True
         if name:
-            if self.server.runtime.panel.is_owner(name):
-                if getattr(self, "command", "GET") in ("POST", "DELETE", "PUT", "PATCH") \
-                        and self.headers.get("X-Panel-Request") != "1":
-                    return 403
-                return None
-            return 403
+            return 403, None, False
         if not expected:
-            return 404
-        return 403
+            return 404, None, False
+        return 403, None, False
 
     def _admin_unauthorized(self, code: int) -> None:
         self._json(code, {"error": "forbidden" if code == 403 else "not found"})
@@ -1736,7 +1746,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._json(code, obj)
                 return
             if parsed.path.startswith("/admin/panel/"):
-                code = self._admin_auth()
+                code, actor, via_token = self._admin_actor()
                 if code:
                     self._admin_unauthorized(code)
                     return
@@ -1744,7 +1754,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if payload is None:
                     return
                 panel = runtime.panel
-                if parsed.path == "/admin/panel/users/plan":
+                if parsed.path == "/admin/panel/users/create":
+                    code, obj = panel.admin_create_user(
+                        payload, actor=actor, via_token=via_token)
+                elif parsed.path == "/admin/panel/vps/assign":
+                    code, obj = panel.admin_assign_vps(payload, actor=actor)
+                elif parsed.path == "/admin/panel/users/plan":
                     code, obj = panel.admin_set_plan(payload)
                 elif parsed.path == "/admin/panel/users/suspend":
                     code, obj = panel.admin_suspend(payload)

@@ -1306,6 +1306,138 @@ def main() -> int:
           "Dedicated VPS — choose your specs" in P.render_landing_section()
           and "Pro Plus VPS" in P.render_landing_section())
 
+    # ---- owner creates users + assigns plans / dedicated VPS ----
+    code, obj = vps_panel.admin_create_user(
+        {"username": "cust1", "plan": "premium", "days": 30,
+         "generate_password": True}, actor="siteowner")
+    gen_pw = obj.get("generated_password", "")
+    cust1 = obj.get("user", {})
+    check("owner create: user + premium plan + generated pw shown once",
+          code == 201 and cust1.get("plan") == "premium"
+          and cust1.get("limits", {}).get("servers") == 5
+          and cust1.get("created_by") == "siteowner"
+          and cust1.get("twofa_enabled") is False
+          and cust1.get("plan_expires", 0) > time.time() + 29 * 86400
+          and len(gen_pw) >= 12
+          and gen_pw not in open(P.panel_path()).read(), f"{code} {obj}")
+    check("owner create: created user can log in with generated pw",
+          vps_panel.login({"username": "cust1", "password": gen_pw})[0] == 200)
+    check("owner create: plan limits enforced for created user",
+          vps_panel.create_server("cust1", {"name": "c1bot", "type": "bot",
+                                            "template": "bash"})[0] == 201
+          and vps_panel.create_server("cust1", {"name": "c1bot2", "type": "bot",
+                                                "template": "bash"})[0] == 201)
+    check("owner create: duplicate/reserved/short-pw/unknown-plan rejected",
+          vps_panel.admin_create_user({"username": "cust1"},
+                                      actor="siteowner")[0] == 409
+          and vps_panel.admin_create_user({"username": "root"},
+                                          actor="siteowner")[0] == 400
+          and vps_panel.admin_create_user(
+              {"username": "custx", "password": "short"},
+              actor="siteowner")[0] == 400
+          and vps_panel.admin_create_user(
+              {"username": "custx", "plan": "titan"},
+              actor="siteowner")[0] == 400)
+    code, obj = vps_panel.admin_create_user(
+        {"username": "cust2", "password": "cust2pass99", "plan": "free"},
+        actor="siteowner")
+    check("owner create: set password + free plan, login works",
+          code == 201 and "generated_password" not in obj
+          and obj["user"]["plan"] == "free"
+          and obj["user"]["limits"]["servers"] == 1
+          and vps_panel.login({"username": "cust2",
+                               "password": "cust2pass99"})[0] == 200)
+    code, obj = vps_panel.admin_create_user(
+        {"username": "cust3", "plan": "plus", "days": 7}, via_token=True)
+    check("owner create: admin token can create normal user (default generate)",
+          code == 201 and obj["user"]["plan"] == "plus"
+          and obj["user"]["created_by"] == "admin-token"
+          and bool(obj.get("generated_password")))
+    check("owner create: token cannot create owner, confirm required, env wins",
+          vps_panel.admin_create_user(
+              {"username": "boss2", "plan": "owner", "confirm": True},
+              via_token=True)[0] == 403
+          and vps_panel.admin_create_user(
+              {"username": "boss2", "plan": "owner"},
+              actor="siteowner")[0] == 400
+          and vps_panel.admin_create_user(
+              {"username": "boss2", "plan": "owner", "confirm": True},
+              actor="siteowner")[0] == 409)  # PANEL_OWNER_USERNAMES=siteowner
+    os.environ.pop("PANEL_OWNER_USERNAMES", None)
+    try:
+        code, obj = vps_panel.admin_create_user(
+            {"username": "boss2", "plan": "owner", "confirm": True},
+            actor="siteowner")
+        check("owner create: owner session creates another owner (no env pin)",
+              code == 201 and obj["user"]["is_owner"] is True
+              and obj["user"]["limits"]["servers"] == 999
+              and vps_panel.login(
+                  {"username": "boss2",
+                   "password": obj["generated_password"]})[0] == 200,
+              f"{code} {obj}")
+    finally:
+        os.environ["PANEL_OWNER_USERNAMES"] = "siteowner"
+    # non-owner session cannot reach admin create/assign routes (403)
+    _alice_tok = panel.login({"username": "alice",
+                              "password": "hunter2pass"})[2]
+    check("owner create: non-owner session denied admin auth 403",
+          _admin_auth_for(_alice_tok, "POST", {"X-Panel-Request": "1"}) == 403
+          and _admin_auth_for(otok, "POST", {"X-Panel-Request": "1"}) is None)
+    # owner assigns dedicated VPS: bypasses 1-per-customer guard, comp price
+    os.environ["RENDER_API_KEY"] = "rnd_testkey_never_log_me"
+    os.environ["RENDER_OWNER_ID"] = "tea-testowner"
+    n_create = len([c for c in fake.calls if c["method"] == "POST"
+                    and c["url"].endswith("/v1/services")])
+    code, obj = vps_panel.admin_assign_vps(
+        {"username": "buyer2", "plan": "pro", "disk_gb": 10,
+         "generate_password": True}, actor="siteowner")
+    aorder = obj.get("order", {})
+    check("owner assign VPS: order for target user, guard bypassed, comp",
+          code == 201 and aorder.get("user") == "buyer2"
+          and aorder.get("status") == "provisioning"
+          and aorder.get("price_usd") == 0
+          and aorder.get("assigned_by") == "siteowner"
+          and "comp" in (aorder.get("note") or "")
+          and aorder.get("render_cost_usd") == 85
+          and bool(obj.get("generated_password"))
+          and obj["generated_password"] not in open(P.panel_path()).read()
+          and len([c for c in fake.calls if c["method"] == "POST"
+                   and c["url"].endswith("/v1/services")]) == n_create + 1,
+          f"{code} {obj}")
+    code, obj = vps_panel.admin_assign_vps(
+        {"username": "buyer2", "plan": "starter", "disk_gb": 5,
+         "generate_password": True, "comp": False, "note": "paid cash"},
+        actor="siteowner")
+    check("owner assign VPS: second assign ok, catalog price when not comp",
+          code == 201 and obj["order"]["price_usd"] == 10
+          and obj["order"]["note"] == "paid cash")
+    check("owner assign VPS: unknown user/spec rejected",
+          vps_panel.admin_assign_vps(
+              {"username": "ghost", "plan": "pro", "disk_gb": 5,
+               "generate_password": True}, actor="siteowner")[0] == 404
+          and vps_panel.admin_assign_vps(
+              {"username": "buyer2", "plan": "titan", "disk_gb": 5,
+               "generate_password": True}, actor="siteowner")[0] == 400)
+    os.environ.pop("RENDER_API_KEY", None)
+    os.environ.pop("RENDER_OWNER_ID", None)
+    code, obj = vps_panel.admin_assign_vps(
+        {"username": "cust1", "plan": "starter", "disk_gb": 5,
+         "generate_password": True}, actor="siteowner")
+    check("owner assign VPS: no Render setup -> awaiting_setup, pw still shown",
+          code == 503 and obj["order"]["status"] == "awaiting_setup"
+          and bool(obj.get("generated_password")))
+    admin_html4 = gwweb.render_admin(status)
+    check("owner create/assign: admin UI cards, endpoints, copy/download, Apply plan",
+          "Create panel user (owner)" in admin_html4
+          and "Create user + assign plan" in admin_html4
+          and "/admin/panel/users/create" in admin_html4
+          and "Assign dedicated VPS to a user (owner)" in admin_html4
+          and "/admin/panel/vps/assign" in admin_html4
+          and "Assign plan:" in admin_html4 and "Apply plan" in admin_html4
+          and "Download .txt" in admin_html4
+          and "showGeneratedPw" in admin_html4
+          and "panelUserList" in admin_html4)
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

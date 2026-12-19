@@ -703,11 +703,11 @@ function loadPanelAdmin(){
         actions="<span class='tag ok'>Owner</span> <span class='sub'>unlimited · protected</span>"+
           (u.twofa_enabled?" <button class='btn dng' onclick='resetPanel2fa(\""+esc(u.username)+"\")'>Reset 2FA</button>":"");
       }else{
-        actions="<select class='inp' style='width:auto;display:inline-block' id='plan-"+esc(u.username)+"'>"+
+        actions="<span class='sub'>Assign plan:</span> <select class='inp' style='width:auto;display:inline-block' id='plan-"+esc(u.username)+"'>"+
         ["free","starter","premium","plus"].map(function(pl){
           return "<option value='"+pl+"'"+(u.stored_plan===pl?" selected":"")+">"+pl+"</option>";}).join("")+
-        "</select> <input class='inp' style='width:70px;display:inline-block' type='number' min='1' value='30' title='days' id='days-"+esc(u.username)+"'>"+
-        " <button class='btn pr' onclick='setPanelPlan(\""+esc(u.username)+"\")'>Set plan</button> "+
+        "</select> <input class='inp' style='width:70px;display:inline-block' type='number' min='1' value='30' title='days' id='days-"+esc(u.username)+"'> <span class='sub'>days</span>"+
+        " <button class='btn pr' onclick='setPanelPlan(\""+esc(u.username)+"\")'>Apply plan</button> "+
         "<button class='btn "+(u.suspended?"":"dng")+"' onclick='suspendPanelUser(\""+esc(u.username)+"\","+(u.suspended?"false":"true")+")'>"+
         (u.suspended?"Unsuspend":"Suspend")+"</button> "+
         (u.twofa_enabled?"<button class='btn dng' onclick='resetPanel2fa(\""+esc(u.username)+"\")'>Reset 2FA</button> ":"")+
@@ -724,6 +724,9 @@ function loadPanelAdmin(){
         "<td style='white-space:nowrap'>"+actions+"</td></tr>";
     });
     $("pBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no panel users yet</td></tr>";
+    var dl=$("panelUserList");
+    if(dl)dl.innerHTML=(r.doc.users||[]).map(function(u){
+      return "<option value='"+esc(u.username)+"'>";}).join("");
   });
   api("/admin/panel/servers").then(function(r){
     if(r.status!==200)return;
@@ -744,6 +747,21 @@ function loadVpsOrders(){
     var d=r.doc||{};
     $("vpsWarn").innerHTML="<b>⚠ Cost warning:</b> "+esc(d.warning||"")+
       (d.render_configured?"":" <b>RENDER_API_KEY / RENDER_OWNER_ID not set — buys wait as awaiting_setup.</b>");
+    var specSel=$("avSpec"),diskSel=$("avDisk");
+    if(specSel&&d.catalog){
+      var cur=specSel.value;
+      specSel.innerHTML=Object.keys(d.catalog).map(function(k){
+        var s=d.catalog[k];
+        return "<option value='"+esc(k)+"'>"+esc(s.label)+" — "+esc(s.cpu)+" · "+
+          esc(s.ram_mb)+" MB · $"+esc(s.price_usd)+"/30d</option>";}).join("");
+      if(cur)specSel.value=cur;
+    }
+    if(diskSel&&d.disk_choices_gb){
+      var curDisk=diskSel.value;
+      diskSel.innerHTML=d.disk_choices_gb.map(function(g){
+        return "<option value='"+g+"'>"+g+" GB disk</option>";}).join("");
+      if(curDisk)diskSel.value=curDisk;
+    }
     var body="";
     (d.orders||[]).forEach(function(o){
       var actions="";
@@ -799,6 +817,91 @@ function resetPanel2fa(name){
   if(!confirm("Reset 2FA for '"+name+"'? Their authenticator + recovery codes are cleared and sessions revoked."))return;
   api("/admin/panel/users/reset-2fa","POST",{username:name}).then(function(r){
     toast(r.doc.ok?name+" 2FA reset":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
+}
+function showGeneratedPw(elId,username,password,label){
+  var el=$(elId);if(!el)return;
+  el.style.display="block";
+  el.innerHTML="<b>"+esc(label)+" — save it now, shown once.</b>"+
+    "<pre class='mono' style='margin:8px 0'>username: "+esc(username)+
+    "\npassword: "+esc(password)+"</pre>"+
+    "<button class='btn pr' onclick='copyGeneratedPw(this)'>Copy</button> "+
+    "<button class='btn' onclick='downloadGeneratedPw(this)'>Download .txt</button>";
+  el.dataset.username=username;el.dataset.password=password;el.dataset.label=label;
+}
+function copyGeneratedPw(btn){
+  var el=btn.parentElement;
+  var text="username: "+el.dataset.username+"\npassword: "+el.dataset.password+"\n";
+  if(navigator.clipboard&&navigator.clipboard.writeText)
+    navigator.clipboard.writeText(text).then(function(){toast("copied",true);},
+      function(){toast("copy failed — use Download",false);});
+  else toast("copy unavailable — use Download",false);
+}
+function downloadGeneratedPw(btn){
+  var el=btn.parentElement;
+  var text=el.dataset.label+"\nusername: "+el.dataset.username+
+    "\npassword: "+el.dataset.password+
+    "\nSaved: "+new Date().toISOString()+"\nKeep this file safe.\n";
+  var a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([text],{type:"text/plain"}));
+  a.download="credentials-"+el.dataset.username+".txt";
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(function(){URL.revokeObjectURL(a.href);},1000);
+}
+function createPanelUser(){
+  var name=$("cuName").value.trim().toLowerCase();
+  var plan=$("cuPlan").value;
+  var body={username:name,plan:plan,
+    days:parseInt($("cuDays").value||"30",10)||30,
+    generate_password:$("cuGenPw").checked};
+  if(!$("cuGenPw").checked)body.password=$("cuPw").value;
+  if(plan==="owner"){
+    if(!$("cuConfirmOwner").checked){
+      toast("tick 'confirm owner' to create another owner",false);return;}
+    if(!confirm("Create '"+name+"' as OWNER with unlimited plan and full admin control?"))return;
+    body.confirm=true;
+  }
+  api("/admin/panel/users/create","POST",body).then(function(r){
+    var d=r.doc||{};
+    if(d.ok){
+      toast("user "+name+" created ("+plan+")",true);
+      if(d.generated_password)
+        showGeneratedPw("cuOut",name,d.generated_password,"Generated panel password");
+      else{$("cuOut").style.display="block";
+        $("cuOut").innerHTML="<b>User "+esc(name)+" created</b> with the password you set. "+
+          "They log in at /login and can enable 2FA in their dashboard.";}
+      $("cuPw").value="";
+      loadPanelAdmin();
+    }else toast(d.error||("HTTP "+r.status),false);
+  });
+}
+function assignVps(){
+  var name=$("avUser").value.trim().toLowerCase();
+  var body={username:name,plan:$("avSpec").value,
+    disk_gb:parseInt($("avDisk").value||"5",10)||5,
+    ssh_username:$("avSshUser").value.trim().toLowerCase()||name,
+    pubkey:$("avKey").value.trim(),
+    generate_password:$("avGenPw").checked,
+    comp:$("avComp").checked,
+    note:$("avNote").value.trim()};
+  if(!$("avGenPw").checked&&$("avPw").value)body.password=$("avPw").value;
+  if(!confirm("Assign a dedicated VPS ("+$("avSpec").value+", "+body.disk_gb+
+      " GB) to '"+name+"'? This creates a real paid Render service on your account."))return;
+  api("/admin/panel/vps/assign","POST",body).then(function(r){
+    var d=r.doc||{};
+    var o=d.order||{};
+    if(d.ok||o.id){
+      toast("VPS assigned to "+name+": "+(o.status||""),!!d.ok);
+      if(d.generated_password)
+        showGeneratedPw("avOut",o.ssh_username||name,d.generated_password,
+                        "Generated SSH password for "+name+"'s dedicated VPS");
+      else{$("avOut").style.display="block";
+        $("avOut").innerHTML="<b>Dedicated VPS for "+esc(name)+"</b>: "+esc(o.status||"")+
+          (o.error?" — "+esc(o.error):"")+
+          ". Termius host/port appears in their dashboard and below after Refresh.";}
+      $("avPw").value="";
+      loadVpsOrders();
+    }else toast(d.error||("HTTP "+r.status),false);
+  });
 }
 function panelServerAction(id,action){
   if(action==="delete"&&!confirm("Delete this panel server?"))return;
@@ -926,10 +1029,61 @@ def render_admin(status: dict) -> str:
           <div class="sub" style="margin-top:10px">Public “Get an account” requests land here. Approve creates the isolated account with the requested key/quota; reject discards the request.</div>
         </div>
         <div class="card2">
+          <h2>Create panel user (owner)</h2>
+          <div class="sub" style="margin-bottom:10px">You create the account and assign the plan — no need for the customer to register. They log in at <span class="mono">/login</span> and can enable 2FA themselves. Creating another <b>owner</b> (unlimited + full admin control) needs your owner login (admin token cannot), the confirm tick, and — if <span class="mono">PANEL_OWNER_USERNAMES</span> is set — their name listed there.</div>
+          <div class="frm">
+            <div><span class="lbl" style="margin-top:0">Username</span><input id="cuName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="customer1"></div>
+            <div><span class="lbl" style="margin-top:0">Panel password (min 8; or generate)</span>
+            <input id="cuPw" class="inp" type="password" autocomplete="new-password" placeholder="set password">
+            <label class="sub"><input type="checkbox" id="cuGenPw" checked> Generate password (shown once, copy/download)</label></div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+              <div><span class="lbl" style="margin-top:0">Assign plan</span>
+              <select id="cuPlan" class="inp" style="width:auto">
+                <option value="free">Free — 1 server · 128 MB</option>
+                <option value="starter">Starter — 3 servers · 512 MB</option>
+                <option value="premium" selected>Premium — 5 servers · 1024 MB</option>
+                <option value="plus">Plus — 10 servers · 2048 MB</option>
+                <option value="owner">Owner — unlimited + full control</option>
+              </select></div>
+              <div><span class="lbl" style="margin-top:0">Days</span><input id="cuDays" class="inp" type="number" min="1" max="3650" value="30" style="width:90px"></div>
+              <label class="sub"><input type="checkbox" id="cuConfirmOwner"> Confirm owner creation</label>
+            </div>
+            <div><button type="button" class="btn pr" onclick="createPanelUser()">Create user + assign plan</button></div>
+            <div id="cuOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
+          </div>
+        </div>
+        <div class="card2">
           <h2>Panel users (VPS + bot hosting)</h2>
           <table class="t"><thead><tr><th>User</th><th>Plan</th><th>Servers</th><th>Storage</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="pBody"></tbody></table>
           <div class="sub" style="margin-top:10px">Owner (first registered user, or PANEL_OWNER_USERNAMES) has the unlimited Owner plan, full admin control from their panel login, and cannot be suspended, plan-set or deleted. Set plan activates a paid plan for the chosen days (manual payment). Suspend blocks login, stops bot servers and revokes sessions. Reset 2FA clears a locked-out user's authenticator + recovery codes and revokes sessions. Delete user stops/deletes their bot servers and workspaces, removes their SSH account (home data kept) and revokes sessions.</div>
+        </div>
+        <div class="card2">
+          <h2>Assign dedicated VPS to a user (owner)</h2>
+          <div class="sub" style="margin-bottom:10px">Give any panel user their own dedicated Render instance without the buy flow — bypasses the 1-per-customer limit. Comp by default (price recorded $0). This creates a real paid Render service on your account.</div>
+          <div class="frm">
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+              <div><span class="lbl" style="margin-top:0">Panel user</span>
+              <input id="avUser" class="inp" list="panelUserList" placeholder="customer1" style="width:180px">
+              <datalist id="panelUserList"></datalist></div>
+              <div><span class="lbl" style="margin-top:0">Specs</span>
+              <select id="avSpec" class="inp" style="width:auto"><option value="starter">Starter</option></select></div>
+              <div><span class="lbl" style="margin-top:0">Disk</span>
+              <select id="avDisk" class="inp" style="width:auto"><option value="5">5 GB disk</option></select></div>
+              <div><span class="lbl" style="margin-top:0">SSH username (default = panel user)</span>
+              <input id="avSshUser" class="inp" placeholder="same as panel user" style="width:180px"></div>
+            </div>
+            <div><span class="lbl" style="margin-top:0">SSH public key (optional if password set)</span>
+            <textarea id="avKey" class="inp" placeholder="ssh-ed25519 AAAA... user@host"></textarea></div>
+            <div><span class="lbl" style="margin-top:0">SSH password (min 12; or generate)</span>
+            <input id="avPw" class="inp" type="password" autocomplete="new-password" placeholder="set SSH password">
+            <label class="sub"><input type="checkbox" id="avGenPw" checked> Generate SSH password (shown once, copy/download)</label>
+            <label class="sub" style="margin-left:14px"><input type="checkbox" id="avComp" checked> Comp (record price $0)</label></div>
+            <div><span class="lbl" style="margin-top:0">Note (optional)</span>
+            <input id="avNote" class="inp" placeholder="e.g. paid cash / friend"></div>
+            <div><button type="button" class="btn pr" onclick="assignVps()">Assign dedicated VPS</button></div>
+            <div id="avOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
+          </div>
         </div>
         <div class="card2">
           <h2>Dedicated VPS orders (Render instances)</h2>
