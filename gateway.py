@@ -1209,7 +1209,10 @@ class GatewayRuntime:
             pg_comp = dict(self.health.get("components", {}).get("pinggy", {}) or {})
         port_open = check_tcp("127.0.0.1", SSH_PORT, 0.5) if sshd_alive else False
         t_ready, conns = tunnel_state(0.5) if cf_alive else (False, None)
-        ok = bool(sshd_alive and port_open and cf_alive and t_ready and http_alive)
+        # Child VPS instances have no Cloudflare tunnel: health must not
+        # require cloudflared when no TUNNEL_TOKEN is configured.
+        ok = bool(sshd_alive and port_open and http_alive
+                  and (not self.tunnel_configured or (cf_alive and t_ready)))
         return {
             "ok": ok,
             "sshd": {"alive": sshd_alive, "port_open": port_open},
@@ -1241,7 +1244,8 @@ class GatewayRuntime:
         t_ready, conns = tunnel_state(0.7) if cf_alive else (False, None)
         with self.lock:
             http_alive = bool(self.http_threads) and all(t.is_alive() for t in self.http_threads)
-        ok = bool(sshd_alive and port_open and cf_alive and t_ready and http_alive and self.tunnel_configured)
+        ok = bool(sshd_alive and port_open and http_alive
+                  and (not self.tunnel_configured or (cf_alive and t_ready)))
         now = time.time()
         iso = C.iso_time(now)
         next_iso = C.iso_time(now + interval)
