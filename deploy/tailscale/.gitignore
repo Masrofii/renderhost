@@ -1,0 +1,6 @@
+# Source-only: the tsnet sidecar is built in-Docker (multi-stage) and never committed.
+# Ignore any locally-built binaries.
+bin/
+*.exe
+tsnet-gw
+tsnet-gw-linux-amd64

@@ -9,6 +9,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
 COPY noaudit.c /tmp/noaudit.c
 RUN gcc -shared -fPIC -O2 -Wall -o /libnoaudit.so /tmp/noaudit.c
 
+# Tailscale tsnet userspace relay: compile the sidecar from source (static, no CGO).
+# Source-only: no binary is committed; this stage builds it in-image.
+FROM golang:1.27.5 AS tsnet-build
+WORKDIR /src
+COPY deploy/tailscale/tsnet-sidecar/go.mod deploy/tailscale/tsnet-sidecar/go.sum ./
+RUN go mod download
+COPY deploy/tailscale/tsnet-sidecar/ ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -buildvcs=false -trimpath -ldflags "-s -w" -o /out/tsnet-gw .
+
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -34,6 +44,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
 COPY --from=audit-shim /libnoaudit.so /usr/local/lib/libnoaudit.so
+# tsnet userspace relay (source-only build above; auto-started in CMD below)
+COPY --from=tsnet-build /out/tsnet-gw /usr/local/bin/tsnet-gw
+COPY deploy/tailscale/run-tsnet.sh /usr/local/bin/run-tsnet.sh
+COPY deploy/tailscale/verify.sh /usr/local/bin/verify.tsnet.sh
+RUN chmod +x /usr/local/bin/tsnet-gw /usr/local/bin/run-tsnet.sh /usr/local/bin/verify.tsnet.sh
+# state dir on the persistent disk; relay logs/PID/fqdn.txt land here
+ENV TSNET_DIR=/data/tsnet-gw
 
 RUN mkdir -p /data /run/sshd /usr/local/bin \
     && chmod 755 /usr/local/bin/cloudflared /usr/local/lib/libnoaudit.so
@@ -49,5 +66,9 @@ RUN chmod 755 /usr/local/bin/gateway.py /usr/local/bin/gwshell.py /usr/local/bin
 # $PORT (set by Render, default 8080): Render web service health check + routing
 EXPOSE 8080
 
+# Auto-start the tsnet userspace relay in the background, then keep the
+# gateway in the foreground. cloudflared stays UNTOUCHED until `verify`
+# (verify.tsnet.sh) passes. The sidecar needs TS_AUTH_KEY; without it it
+# exits and the legacy Cloudflare relay keeps working (graceful degrade).
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python3", "-u", "/usr/local/bin/gateway.py"]
+CMD ["/bin/sh", "-c", "/usr/local/bin/run-tsnet.sh & exec python3 -u /usr/local/bin/gateway.py"]

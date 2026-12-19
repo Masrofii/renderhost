@@ -1,0 +1,55 @@
+# ============================================================================
+# tsnet userspace relay - SOURCE-ONLY multi-stage build. No binary is committed;
+# the image compiles tsnet-gw from source (static, no CGO, no TUN at runtime).
+#
+# Integrate into your existing ./Dockerfile (repo Masrofii/renderhost, branch main
+# - the Render service 'ssh-gateway' currently still points at Masrofii/Solver_cf @
+#   ssh-gateway; switch it to renderhost in Render once the stack is pushed there),
+# docker context = repo root, dockerfile = ./Dockerfile.
+#
+# Repo layout the COPY paths assume (add these files to the repo):
+#   deploy/tailscale/tsnet-sidecar/main.go
+#   deploy/tailscale/tsnet-sidecar/go.mod
+#   deploy/tailscale/tsnet-sidecar/go.sum
+#   deploy/tailscale/run-tsnet.sh
+#   deploy/tailscale/verify.sh
+#
+# Set as Render env vars:
+#   TS_AUTH_KEY  = your normal-account Tailscale auth key   (secret, NOT in the image)
+#   TSNET_DIR    = /data/tsnet-gw   (persistent disk mount)
+# ============================================================================
+
+# --- Build stage: compile the sidecar from source ---------------------------
+# Pin the exact toolchain the go.mod requires (go 1.27.5). 'golang:1.27' (latest
+# 1.27 patch) also works; 1.27.5 is what was used to verify the build.
+FROM golang:1.27.5 AS tsnet-build
+WORKDIR /src
+# Layer-cache the module graph, then copy the source and build the static binary.
+COPY deploy/tailscale/tsnet-sidecar/go.mod deploy/tailscale/tsnet-sidecar/go.sum ./
+RUN go mod download
+COPY deploy/tailscale/tsnet-sidecar/ ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -buildvcs=false -trimpath -ldflags "-s -w" -o /out/tsnet-gw .
+
+# --- Append to your FINAL / runtime stage ------------------------------------
+# (Merge these lines into the stage that produces the image Render runs.)
+#
+#   COPY --from=tsnet-build /out/tsnet-gw /usr/local/bin/tsnet-gw
+#   COPY deploy/tailscale/run-tsnet.sh /usr/local/bin/run-tsnet.sh
+#   COPY deploy/tailscale/verify.sh    /usr/local/bin/verify.tsnet.sh
+#   RUN chmod +x /usr/local/bin/tsnet-gw /usr/local/bin/run-tsnet.sh /usr/local/bin/verify.tsnet.sh
+#   ENV TSNET_DIR=/data/tsnet-gw
+#
+#   # Auto-start the relay in the CMD, in the background, alongside your
+#   # existing foreground stack (gateway.py + cloudflared today). cloudflared
+#   # stays UNTOUCHED until verify (verify.tsnet.sh) passes.
+#   # Replace <your existing foreground command> with whatever your image runs:
+#   CMD ["/bin/sh","-c","run-tsnet.sh & exec <your existing foreground command>"]
+#
+# Example, if your current foreground command is 'python gateway.py ...':
+#   CMD ["/bin/sh","-c","run-tsnet.sh & exec python gateway.py --port 8080 --workers 2"]
+#
+# Then, from inside the container (or Render SSH) once it is up:
+#   bash /usr/local/bin/verify.tsnet.sh        # gates on public key + tailnet listener
+#   ssh -p 2222 admin@$(head -1 /data/tsnet-gw/fqdn.txt)
+#
