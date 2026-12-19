@@ -42,13 +42,29 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   admin** after payment (set `PANEL_PAYMENT_INFO` to your crypto/payment
   instructions; there is no payment integration and no auto-activation).
   Expired paid plans fall back to Free limits without deleting servers.
-  Admin (`/admin`, `GATEWAY_ADMIN_TOKEN`) can set plan/expiry, suspend/
-  unsuspend panel users (blocks login, stops bots, revokes sessions) and
-  stop/delete panel servers. Panel data is `config/panel.json` (0600,
+  Admin (`/admin`) can set plan/expiry, suspend/unsuspend panel users
+  (blocks login, stops bots, revokes sessions), reset 2FA, delete panel
+  users (bot workspaces deleted, SSH account removed with home data kept),
+  stop/delete any panel server, approve/reject signup requests and manage
+  SSH users. Panel data is `config/panel.json` (0600,
   pbkdf2 password hashes, hashed session tokens, HttpOnly SameSite cookie,
   CSRF header required on panel POSTs). Bot processes run in their own
   process group with file-size/CPU/nofile rlimits, as the customer's isolated
   Linux user when one exists, otherwise as the container user.
+- **Panel owner**: the owner gets the unlimited **Owner** plan (999 servers,
+  4096 MB, no expiry, no upgrade UI) and full admin control from their panel
+  login — no `GATEWAY_ADMIN_TOKEN` needed (the token still works as a
+  fallback). Claim it either way: **register first** (with
+  `PANEL_OWNER_USERNAMES` unset, the very first registered panel user
+  automatically becomes owner, persisted as `role: "owner"`), or set
+  `PANEL_OWNER_USERNAMES=yourname` (comma-separated, case-insensitive) in
+  Render and register with that username. **Set the env to lock it**: when
+  set, env wins — listed users are owners and everyone else (including a
+  bootstrap owner) is not, which is also how you revoke ownership. Owner
+  cannot be suspended, plan-set or deleted from the admin UI/API; a
+  suspended owner still cannot log in. Cookie-authenticated admin
+  mutations require the `X-Panel-Request: 1` CSRF header; non-owner panel
+  users get 403 on all admin APIs.
 - **Panel 2FA (authenticator TOTP)**: in the dashboard under
   **Security · Two-factor authentication**, click **Set up 2FA**, scan the
   QR code (rendered locally with `python3-qrcode`; the secret never goes to
@@ -105,7 +121,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | --- | --- | --- |
 | `TUNNEL_TOKEN` | yes | Cloudflare Tunnel token for the gateway tunnel |
 | `GATEWAY_USERS` | yes | JSON: `{"admin":{"pubkeys":["ssh-ed25519 AAAA..."],"quota_mb":128}}` |
-| `GATEWAY_ADMIN_TOKEN` | optional | Enables the admin API + `/admin` actions: `GET/POST/DELETE /admin/users`, `GET /admin/logs`, `POST /admin/repair` (`X-Admin-Token` header, `component=sshd|cloudflared|tailscale`), `GET /admin/diagnostics`, panel admin `GET /admin/panel/users|servers`, `POST /admin/panel/users/plan|suspend`, `POST /admin/panel/servers/<id>/stop|delete` |
+| `GATEWAY_ADMIN_TOKEN` | optional | Fallback admin credential (`X-Admin-Token` header) for the admin API + `/admin` actions. A logged-in panel owner needs no token. Covers `GET/POST/DELETE /admin/users`, signup requests, `GET /admin/logs`, `POST /admin/repair`, `GET /admin/diagnostics`, panel admin `GET /admin/panel/users|servers`, `POST /admin/panel/users/plan|suspend|reset-2fa|delete`, `POST /admin/panel/servers/<id>/stop|delete` |
+| `PANEL_OWNER_USERNAMES` | optional (recommended) | Comma-separated panel usernames that are owners (unlimited Owner plan + full admin control via panel login). When set, env wins over the first-registered bootstrap owner. Set it to lock/revoke ownership |
 | `PANEL_PAYMENT_INFO` | optional | Payment instructions shown on pricing/dashboard (e.g. crypto address + contact). Paid plans stay manual: customer pays, admin sets the plan in `/admin` |
 | `PANEL_NAME` | optional | Issuer name for panel 2FA authenticator entries (default `SSH Gateway Panel`) |
 | `TS_AUTH_KEY` | optional | Tailscale auth key for tailscaled (Funnel :443 + tailnet serve :2222). Preferred name; set this one on Render. Use a reusable key |
@@ -134,8 +151,10 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   `POST /panel/api/servers`, `POST /panel/api/servers/<id>/start|stop|restart|delete|settings|ssh-key`,
   `GET /panel/api/servers/<id>/log|files|files/read`,
   `POST /panel/api/servers/<id>/files/write|upload|delete`;
-  admin: `POST /admin/panel/users/plan|suspend|reset-2fa`,
-  `POST /admin/panel/servers/<id>/stop|delete`
+  admin (owner session or `X-Admin-Token`; cookie mutations need
+  `X-Panel-Request: 1`): `GET /admin/panel/users|servers`,
+  `POST /admin/panel/users/plan|suspend|reset-2fa|delete` (delete needs
+  `confirm: true`), `POST /admin/panel/servers/<id>/stop|delete`
 - Existing routes unchanged: `/health`, `/api/status`, `POST /signup`,
   `/admin/users`, `/admin/signup-requests`, `/admin/logs`, `/admin/repair`
 - `gwshell.py` — login shell wrapper, RLIMIT setup, restricted cleanup shell

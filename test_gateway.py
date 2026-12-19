@@ -374,6 +374,10 @@ def main() -> int:
 
     # ---- panel: accounts, plans, servers, files, admin ----
     import gwpanel as P
+    # Pin ownership to a not-yet-registered env owner so alice/carol below
+    # are normal users (otherwise alice, first registered, would bootstrap
+    # as owner and bypass the free-plan limits under test).
+    os.environ["PANEL_OWNER_USERNAMES"] = "siteowner"
     ssh_calls = []
     def _panel_upsert(payload):
         ssh_calls.append(payload)
@@ -594,6 +598,142 @@ def main() -> int:
           and "/panel/api/2fa/setup" in P.render_dashboard()
           and "reset-2fa" in gwweb.render_admin(status)
           and "Reset 2FA" in gwweb.render_admin(status))
+
+    # ---- panel owner: env owner, unlimited, full user control ----
+    check("owner: alice/carol are not owners under env pin",
+          panel.public_user("alice")["is_owner"] is False
+          and panel.is_owner("alice") is False)
+    code, obj, otok = panel.register({"username": "siteowner", "password": "ownerpass99"})
+    opub = panel.public_user("siteowner")
+    check("owner: env-listed user registers as owner, unlimited plan",
+          code == 201 and obj.get("is_owner") is True
+          and opub["is_owner"] is True and opub["role"] == "owner"
+          and opub["plan"] == "owner" and opub["plan_label"] == "Owner"
+          and opub["plan_expires"] is None
+          and opub["limits"]["servers"] == 999
+          and opub["limits"]["quota_mb"] == 4096
+          and opub["payment_info"] == "", f"{code} {opub}")
+    owner_bots = [panel.create_server("siteowner", {"name": f"obot{i}", "type": "bot",
+                                                    "template": "bash"})[0]
+                  for i in range(3)]
+    check("owner: bypasses free-plan server limit",
+          owner_bots == [201, 201, 201], str(owner_bots))
+    check("owner: plan cannot be set on owner",
+          panel.admin_set_plan({"username": "siteowner", "plan": "free"})[0] == 409)
+    check("owner: cannot be suspended",
+          panel.admin_suspend({"username": "siteowner", "suspended": True})[0] == 409
+          and panel.login({"username": "siteowner", "password": "ownerpass99"})[0] == 200)
+    check("owner: cannot be deleted",
+          panel.admin_delete_user({"username": "siteowner", "confirm": True})[0] == 409
+          and any(u["username"] == "siteowner" for u in panel.admin_users()["users"]))
+    admin_list = {u["username"]: u for u in panel.admin_users()["users"]}
+    check("owner: admin list shows owner + plan/2fa/servers/usage",
+          admin_list["siteowner"]["is_owner"] is True
+          and admin_list["siteowner"]["servers_used"] == 3
+          and "twofa_enabled" in admin_list["alice"]
+          and "usage_bytes" in admin_list["alice"]
+          and admin_list["alice"]["is_owner"] is False)
+    # owner controls a normal user: suspend, then delete with servers
+    panel.register({"username": "victim", "password": "victimpass99"})
+    code, obj = panel.create_server("victim", {"name": "vbot", "type": "bot",
+                                               "template": "python"})
+    vbot = obj["server"]
+    panel.power("victim", vbot["id"], "start")
+    check("owner: delete user requires confirm",
+          panel.admin_delete_user({"username": "victim"})[0] == 400)
+    code, obj = panel.admin_suspend({"username": "victim", "suspended": True})
+    check("owner: suspends normal user (login blocked, bot stopped)",
+          code == 200 and panel.login({"username": "victim",
+                                        "password": "victimpass99"})[0] == 403
+          and panel.public_server(vbot)["status"] == "stopped")
+    panel.admin_suspend({"username": "victim", "suspended": False})
+    panel.admin_set_plan({"username": "victim", "plan": "premium", "days": 30})
+    panel.create_server("victim", {"name": "vvps", "type": "ssh-vps",
+                                   "pubkey": _mkkey(b"\x07")})
+    vws = panel.workspace(vbot)
+    code, obj = panel.admin_delete_user({"username": "victim", "confirm": True})
+    check("owner: deletes normal user + bot workspace, note states home kept",
+          code == 200 and obj["servers_deleted"] == 2
+          and {"delete": "victim"} in ssh_calls
+          and "home data folder kept" in obj["note"]
+          and not os.path.isdir(vws)
+          and panel.login({"username": "victim", "password": "victimpass99"})[0] == 401
+          and all(u["username"] != "victim" for u in panel.admin_users()["users"])
+          and panel.admin_delete_user({"username": "victim", "confirm": True})[0] == 404,
+          f"{code} {obj}")
+    # admin HTTP auth: owner session / non-owner / token / CSRF header
+    class _FakeServer:
+        pass
+    def _admin_auth_for(token=None, command="GET", extra=None):
+        h = G.GatewayHandler.__new__(G.GatewayHandler)
+        h.command = command
+        h.headers = dict(extra or {})
+        if token:
+            h.headers["Cookie"] = f"gw_panel_session={token}"
+        srv = _FakeServer()
+        srv.runtime = type("RT", (), {"panel": panel})()
+        h.server = srv
+        return h._admin_auth()
+    _saved_admin_tok = os.environ.get("GATEWAY_ADMIN_TOKEN")
+    try:
+        os.environ.pop("GATEWAY_ADMIN_TOKEN", None)
+        check("owner auth: owner session admin GET without token",
+              _admin_auth_for(otok) is None)
+        check("owner auth: owner POST needs CSRF header",
+              _admin_auth_for(otok, "POST") == 403
+              and _admin_auth_for(otok, "POST", {"X-Panel-Request": "1"}) is None
+              and _admin_auth_for(otok, "DELETE", {"X-Panel-Request": "1"}) is None)
+        check("owner auth: non-owner session denied 403",
+              _admin_auth_for(panel.login({"username": "alice",
+                                           "password": "hunter2pass"})[2]) == 403)
+        check("owner auth: no session + no token env -> 404 hidden",
+              _admin_auth_for() == 404)
+        os.environ["GATEWAY_ADMIN_TOKEN"] = "test-admin-token"
+        check("owner auth: token still works, bad token denied",
+              _admin_auth_for(extra={"X-Admin-Token": "test-admin-token"}) is None
+              and _admin_auth_for(command="POST",
+                                  extra={"X-Admin-Token": "test-admin-token"}) is None
+              and _admin_auth_for(extra={"X-Admin-Token": "wrong"}) == 403)
+    finally:
+        if _saved_admin_tok is None:
+            os.environ.pop("GATEWAY_ADMIN_TOKEN", None)
+        else:
+            os.environ["GATEWAY_ADMIN_TOKEN"] = _saved_admin_tok
+    check("owner: dashboard/admin UI has Owner badge, admin link, delete user",
+          "adminLink" in P.render_dashboard() and "Owner" in P.render_dashboard()
+          and "deletePanelUser" in gwweb.render_admin(status)
+          and "/admin/panel/users/delete" in gwweb.render_admin(status)
+          and "X-Panel-Request" in gwweb.render_admin(status))
+    # bootstrap: fresh panel, no env -> first user owner, second not;
+    # env then wins (revokes bootstrap owner, promotes listed user)
+    _saved_data_dir = os.environ["GATEWAY_DATA_DIR"]
+    try:
+        os.environ["GATEWAY_DATA_DIR"] = os.path.join(TMP, "ownerboot")
+        os.environ.pop("PANEL_OWNER_USERNAMES", None)
+        boot = P.Panel(ssh_upsert=_panel_upsert, ssh_delete=_panel_delete)
+        code, obj, btok = boot.register({"username": "boss", "password": "bosspass999"})
+        boot.register({"username": "minion", "password": "minionpass9"})
+        check("owner bootstrap: first registered is owner, second is not",
+              obj.get("is_owner") is True
+              and boot.public_user("boss")["is_owner"] is True
+              and boot.public_user("minion")["is_owner"] is False
+              and boot.create_server("boss", {"name": "b1", "type": "bot",
+                                              "template": "bash"})[0] == 201
+              and boot.create_server("boss", {"name": "b2", "type": "bot",
+                                              "template": "bash"})[0] == 201)
+        os.environ["PANEL_OWNER_USERNAMES"] = "Minion"
+        check("owner env wins: bootstrap revoked, listed user owner (case-insensitive)",
+              boot.public_user("boss")["is_owner"] is False
+              and boot.public_user("minion")["is_owner"] is True
+              and boot.admin_suspend({"username": "boss", "suspended": True})[0] == 200
+              and boot.admin_suspend({"username": "minion", "suspended": True})[0] == 409)
+        os.environ.pop("PANEL_OWNER_USERNAMES", None)
+        check("owner bootstrap restored when env unset",
+              boot.public_user("boss")["is_owner"] is True)
+        boot.shutdown()
+    finally:
+        os.environ["GATEWAY_DATA_DIR"] = _saved_data_dir
+        os.environ["PANEL_OWNER_USERNAMES"] = "siteowner"
     panel.shutdown()
 
     # ---- easy Termius connect: env unification, funnel, tools ----

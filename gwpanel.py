@@ -42,6 +42,8 @@ PLANS = {
     "premium": {"label": "Premium", "price_usd": 3, "servers": 5,  "quota_mb": 1024},
     "plus":    {"label": "Plus",    "price_usd": 5, "servers": 10, "quota_mb": 2048},
 }
+# Owner: unlimited for practical purposes (still bounded by the disk itself).
+OWNER_PLAN = {"label": "Owner", "price_usd": 0, "servers": 999, "quota_mb": 4096}
 TEMPLATES = {
     "python": {"label": "Python bot / API", "command": "python3 main.py",
                "files": {"main.py": "import os, time\nprint('bot online', flush=True)\n"
@@ -222,6 +224,22 @@ def effective_plan(user: dict, now: float | None = None) -> str:
     return plan
 
 
+def owner_usernames_env() -> set[str] | None:
+    """PANEL_OWNER_USERNAMES (comma-separated, case-insensitive), or None
+    when unset/empty. When set, env wins over the stored bootstrap role:
+    listed users are owners, unlisted users are not (revocation path)."""
+    raw = os.environ.get("PANEL_OWNER_USERNAMES", "")
+    names = {n.strip().lower() for n in raw.split(",") if n.strip()}
+    return names or None
+
+
+def is_owner_name(name: str, user: dict | None = None) -> bool:
+    env = owner_usernames_env()
+    if env is not None:
+        return str(name or "").strip().lower() in env
+    return bool(user) and user.get("role") == "owner"
+
+
 class Panel:
     """Panel state + bot process manager. ssh_upsert/ssh_delete are the
     gateway runtime's admin_user_upsert/admin_user_delete callables."""
@@ -276,14 +294,22 @@ class Panel:
                 return 409, {"ok": False, "error": "username already taken"}, None
             if len(data["users"]) >= 500:
                 return 429, {"ok": False, "error": "panel is full"}, None
+            # Owner bootstrap: env-listed users are owners; with no env set,
+            # the very first registered user becomes owner (persisted role).
+            # Set PANEL_OWNER_USERNAMES to lock ownership to named accounts.
+            env_owners = owner_usernames_env()
+            bootstrap = env_owners is None and not data["users"]
+            role = "owner" if (bootstrap or (env_owners and name in env_owners)) else "user"
             data["users"][name] = {"pw": hash_password(password), "plan": "free",
                                    "plan_expires": None, "suspended": False,
+                                   "role": role,
                                    "created_at": C.iso_time()}
             token = self._new_session_locked(data, name)
             self._save(data)
         self._note_attempt(f"reg:{ip}")
-        self.logger(f"PANEL register user={name}")
-        return 201, {"ok": True, "user": name}, token
+        self.logger(f"PANEL register user={name} role={role}")
+        return 201, {"ok": True, "user": name, "role": role,
+                     "is_owner": role == "owner"}, token
 
     def _new_session_locked(self, data: dict, name: str) -> str:
         token = secrets.token_urlsafe(32)
@@ -487,6 +513,21 @@ class Panel:
                 return None
             return name
 
+    def is_owner(self, name: str, data: dict | None = None) -> bool:
+        if not name:
+            return False
+        env = owner_usernames_env()
+        if env is not None:
+            return name.strip().lower() in env
+        data = data or self._load()
+        return is_owner_name(name, data["users"].get(name))
+
+    def limits_for(self, name: str, user: dict) -> dict:
+        """Effective limits dict: Owner plan for owners, else stored plan."""
+        if is_owner_name(name, user):
+            return dict(OWNER_PLAN)
+        return PLANS[effective_plan(user)]
+
     # -------------------------------------------------------------- helpers
     def _user_servers(self, data: dict, name: str) -> list[dict]:
         return [s for s in data["servers"].values() if s.get("owner") == name]
@@ -505,17 +546,21 @@ class Panel:
     def public_user(self, name: str, data: dict | None = None) -> dict:
         data = data or self._load()
         user = data["users"].get(name, {})
-        plan = effective_plan(user)
-        return {"username": name, "plan": plan, "plan_label": PLANS[plan]["label"],
+        owner = is_owner_name(name, user)
+        plan = "owner" if owner else effective_plan(user)
+        limits = dict(OWNER_PLAN) if owner else PLANS[plan]
+        return {"username": name, "plan": plan, "plan_label": limits["label"],
                 "stored_plan": user.get("plan", "free"),
-                "plan_expires": user.get("plan_expires"),
+                "plan_expires": None if owner else user.get("plan_expires"),
+                "role": "owner" if owner else "user",
+                "is_owner": owner,
                 "suspended": bool(user.get("suspended")),
                 "twofa_enabled": bool(self._twofa(user).get("enabled")),
-                "limits": PLANS[plan],
+                "limits": limits,
                 "servers_used": len(self._user_servers(data, name)),
                 "usage_bytes": self.usage_bytes(name, data),
-                "quota_bytes": PLANS[plan]["quota_mb"] * 1024 * 1024,
-                "payment_info": payment_info(),
+                "quota_bytes": limits["quota_mb"] * 1024 * 1024,
+                "payment_info": "" if owner else payment_info(),
                 "plans": PLANS}
 
     def public_server(self, server: dict) -> dict:
@@ -568,7 +613,7 @@ class Panel:
                 return 404, {"ok": False, "error": "user not found"}
             if user.get("suspended"):
                 return 403, {"ok": False, "error": "account suspended"}
-            plan = PLANS[effective_plan(user)]
+            plan = self.limits_for(name, user)
             mine = self._user_servers(data, name)
             if len(mine) >= plan["servers"]:
                 return 409, {"ok": False, "error":
@@ -629,7 +674,7 @@ class Panel:
             server = self._owned_server(data, name, server_id)
             if not server or server.get("type") != "ssh-vps":
                 return 404, {"ok": False, "error": "server not found"}
-            plan = PLANS[effective_plan(data["users"][name])]
+            plan = self.limits_for(name, data["users"][name])
             code, obj = self._provision_ssh_locked(name, payload, plan["quota_mb"], data)
             if code != 200:
                 return code, obj
@@ -786,7 +831,7 @@ class Panel:
             if action in ("start", "restart"):
                 if user.get("suspended"):
                     return 403, {"ok": False, "error": "account suspended"}
-                plan = PLANS[effective_plan(user)]
+                plan = self.limits_for(owner, user)
                 running = sum(1 for s in self._user_servers(data, owner)
                               if s["id"] != server["id"]
                               and self.procs.get(s["id"])
@@ -993,7 +1038,7 @@ class Panel:
             target = self._safe_path(server, rel)
             if target is None or target == os.path.realpath(self.workspace(server)):
                 return 400, {"ok": False, "error": "invalid path"}
-            plan = PLANS[effective_plan(data["users"][name])]
+            plan = self.limits_for(name, data["users"][name])
             existing = os.path.getsize(target) if os.path.isfile(target) else 0
             if self.usage_bytes(name, data) - existing + len(raw) > plan["quota_mb"] * 1024 * 1024:
                 return 409, {"ok": False, "error": "storage quota exceeded"}
@@ -1046,6 +1091,9 @@ class Panel:
             user = data["users"].get(name)
             if not user:
                 return 404, {"ok": False, "error": "user not found"}
+            if is_owner_name(name, user):
+                return 409, {"ok": False, "error":
+                             "owner already has the unlimited Owner plan; plan cannot be set"}
             user["plan"] = plan
             if plan == "free":
                 user["plan_expires"] = None
@@ -1075,6 +1123,8 @@ class Panel:
             user = data["users"].get(name)
             if not user:
                 return 404, {"ok": False, "error": "user not found"}
+            if suspended and is_owner_name(name, user):
+                return 409, {"ok": False, "error": "owner cannot be suspended"}
             user["suspended"] = suspended
             if suspended:
                 data["sessions"] = {h: s for h, s in data["sessions"].items()
@@ -1102,6 +1152,53 @@ class Panel:
             self._save(data)
         self.logger(f"PANEL admin reset 2fa user={name}")
         return 200, {"ok": True, "user": self.public_user(name)}
+
+    def admin_delete_user(self, payload: dict) -> tuple[int, dict]:
+        """Delete a panel user entirely: stops + deletes their bot servers
+        and workspaces, removes their SSH account (home data folder kept,
+        matching SSH delete semantics), revokes sessions/pending 2FA.
+        Owner is protected. Requires explicit confirm=true."""
+        name = str(payload.get("username") or payload.get("name") or "").strip().lower()
+        if payload.get("confirm") is not True:
+            return 400, {"ok": False, "error": "confirm=true is required to delete a panel user"}
+        with self.lock:
+            data = self._load()
+            user = data["users"].get(name)
+            if not user:
+                return 404, {"ok": False, "error": "user not found"}
+            if is_owner_name(name, user):
+                return 409, {"ok": False, "error": "owner cannot be deleted"}
+            servers = self._user_servers(data, name)
+            has_ssh = any(s.get("type") == "ssh-vps" for s in servers) \
+                or name in C.read_users_file()
+            for server in servers:
+                if server.get("type") == "bot":
+                    self._stop_locked(server, save=False)
+            # Remove SSH account first; if that fails, keep the panel user
+            # so the admin can retry instead of orphaning the account.
+            ssh_note = "no SSH account"
+            if has_ssh and name in C.env_user_names():
+                ssh_note = "SSH account is env-managed and was kept"
+            elif has_ssh and self.ssh_delete is not None:
+                code, obj = self.ssh_delete(name)
+                if code != 200 and "not found" not in str(obj.get("error", "")):
+                    return code, {"ok": False,
+                                  "error": obj.get("error", "SSH delete failed")}
+                ssh_note = "SSH account removed; home data folder kept"
+            user_panel_dir = os.path.join(panel_root(), name)
+            if os.path.isdir(user_panel_dir):
+                shutil.rmtree(user_panel_dir, ignore_errors=True)
+            for server in servers:
+                data["servers"].pop(server["id"], None)
+            data["sessions"] = {h: s for h, s in data["sessions"].items()
+                                if s.get("user") != name}
+            data["pending_2fa"] = {h: p for h, p in data["pending_2fa"].items()
+                                   if p.get("user") != name}
+            data["users"].pop(name, None)
+            self._save(data)
+        self.logger(f"PANEL admin delete user={name} servers={len(servers)}")
+        return 200, {"ok": True, "user": name, "servers_deleted": len(servers),
+                     "note": f"panel user deleted; bot workspaces deleted; {ssh_note}"}
 
 
 # --------------------------------------------------------------------------- HTML
@@ -1252,12 +1349,18 @@ function refresh(){
   return api("/panel/api/me").then(function(x){
     if(x.s===401){location.href="/login";return;}
     ME=x.j.user;SERVERS=x.j.servers||[];
-    $("who").textContent=ME.username+" · "+ME.plan_label+" plan";
-    $("usage").textContent="Servers "+ME.servers_used+"/"+ME.limits.servers+
-      " · storage "+fmtBytes(ME.usage_bytes)+" / "+ME.limits.quota_mb+" MB"+
-      (ME.plan_expires?" · plan expires "+new Date(ME.plan_expires*1000).toLocaleDateString():"");
-    $("payInfo").textContent=ME.payment_info?("Upgrade: "+ME.payment_info+" — admin activates manually after payment.")
-      :"Paid plans are activated manually by the admin after payment.";
+    $("who").innerHTML=esc(ME.username)+" · "+esc(ME.plan_label)+" plan"+
+      (ME.is_owner?" <span class='tag ok'>Owner</span>":"");
+    $("adminLink").style.display=ME.is_owner?"inline-block":"none";
+    $("usage").textContent=ME.is_owner
+      ?("Servers "+ME.servers_used+" · unlimited · storage "+fmtBytes(ME.usage_bytes)+" / "+ME.limits.quota_mb+" MB")
+      :("Servers "+ME.servers_used+"/"+ME.limits.servers+
+        " · storage "+fmtBytes(ME.usage_bytes)+" / "+ME.limits.quota_mb+" MB"+
+        (ME.plan_expires?" · plan expires "+new Date(ME.plan_expires*1000).toLocaleDateString():""));
+    $("plansCard").style.display=ME.is_owner?"none":"block";
+    $("payInfo").textContent=ME.is_owner?"Owner — unlimited plan, no upgrade needed."
+      :(ME.payment_info?("Upgrade: "+ME.payment_info+" — admin activates manually after payment.")
+      :"Paid plans are activated manually by the admin after payment.");
     render2fa();
     renderServers();
   });
@@ -1409,7 +1512,7 @@ def render_dashboard() -> str:
     body = f"""
 <div class="row"><div><h1>Panel</h1><div class="sub" id="who">loading…</div>
 <div class="sub" id="usage"></div></div>
-<div class="row"><a class="btn" href="/">Home</a><button class="btn" id="logout">Logout</button></div></div>
+<div class="row"><a class="btn" href="/">Home</a><a class="btn pr" id="adminLink" href="/admin" style="display:none">Admin</a><button class="btn" id="logout">Logout</button></div></div>
 <div id="msg" class="msg"></div>
 <div class="card"><h2>Create server</h2>
 <form id="createForm">
@@ -1424,7 +1527,7 @@ def render_dashboard() -> str:
   <textarea class="inp mono" id="cKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea></div>
   <div style="margin-top:14px"><button class="btn pr" type="submit">Create server</button></div>
 </form></div>
-<div class="card"><h2>Plans & upgrade</h2>{plan_rows}<div class="sub" id="payInfo" style="margin-top:8px"></div></div>
+<div class="card" id="plansCard"><h2>Plans & upgrade</h2>{plan_rows}<div class="sub" id="payInfo" style="margin-top:8px"></div></div>
 <div class="card"><h2>Security · Two-factor authentication (2FA)</h2>
 <div class="sub" id="twofaStatus">loading…</div>
 <div style="margin-top:12px"><button class="btn pr" id="twofaSetupBtn" onclick="setup2fa()">Set up 2FA</button></div>

@@ -458,7 +458,7 @@ function fmtDur(s){s=Math.max(0,Math.floor(+s||0));var d=Math.floor(s/86400);s%=
 function setMsg(txt,ok){var el=$("msg");el.textContent=txt||"";el.className="msg "+(ok?"ok":"err");}
 function toast(txt,ok){setMsg(txt,ok===true);setTimeout(function(){if($("msg").textContent===txt)$("msg").textContent="";},8000);}
 function api(path,method,body){
-  var h={"Content-Type":"application/json"};
+  var h={"Content-Type":"application/json","X-Panel-Request":"1"};
   var t=token();if(t)h["X-Admin-Token"]=t;
   var o={method:method||"GET",headers:h};
   if(body!==undefined)o.body=JSON.stringify(body);
@@ -535,13 +535,9 @@ function renderStatus(s){
 function refreshAdminUsers(){
   loadSignupRequests();
   loadPanelAdmin();
-  if(!token()){
-    $("uNote").innerHTML="<div class='user'><span class='tag bad'>admin token required</span> <span class='sub'>Enter the gateway admin token (GATEWAY_ADMIN_TOKEN) in the sidebar to manage users.</span></div>";
-    $("uBody").innerHTML="";return;
-  }
   api("/admin/users").then(function(r){
-    if(r.status===404){$("uNote").innerHTML="<div class='user'>Admin API is disabled on this gateway (GATEWAY_ADMIN_TOKEN env not set).</div>";$("uBody").innerHTML="";return;}
-    if(r.status===403){$("uNote").innerHTML="<div class='user'><span class='tag bad'>token rejected</span> <span class='sub'>The admin token in the sidebar is wrong.</span></div>";$("uBody").innerHTML="";return;}
+    if(r.status===404){$("uNote").innerHTML="<div class='user'>Admin API is disabled — log in as panel owner, or set GATEWAY_ADMIN_TOKEN and enter it in the sidebar.</div>";$("uBody").innerHTML="";return;}
+    if(r.status===403){$("uNote").innerHTML="<div class='user'><span class='tag bad'>forbidden</span> <span class='sub'>Log in as panel owner, or enter the correct admin token in the sidebar.</span></div>";$("uBody").innerHTML="";return;}
     if(r.status!==200){$("uNote").innerHTML="";return;}
     var doc=r.doc,env=new Set(doc.env_users||[]);
     var body="";
@@ -563,10 +559,9 @@ function refreshAdminUsers(){
   });
 }
 function loadSignupRequests(){
-  if(!token()){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>admin token required</td></tr>";return;}
   api("/admin/signup-requests").then(function(r){
-    if(r.status===404){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>admin API disabled (GATEWAY_ADMIN_TOKEN not set)</td></tr>";return;}
-    if(r.status===403){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>token rejected</td></tr>";return;}
+    if(r.status===404){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>admin API disabled — owner login or admin token required</td></tr>";return;}
+    if(r.status===403){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>forbidden — owner login or admin token required</td></tr>";return;}
     if(r.status!==200)return;
     var reqs=(r.doc||{}).requests||[];
     var body="";
@@ -643,8 +638,8 @@ function loadLogs(){
   $("logBox").textContent="loading…";
   api("/admin/logs?file="+encodeURIComponent(f)+"&n="+encodeURIComponent(n)).then(function(r){
     var d=r.doc||{};
-    if(r.status===403){$("logBox").textContent="admin token required or wrong";return;}
-    if(r.status===404){$("logBox").textContent="admin API disabled (GATEWAY_ADMIN_TOKEN not set)";return;}
+    if(r.status===403){$("logBox").textContent="forbidden — owner login or admin token required";return;}
+    if(r.status===404){$("logBox").textContent="admin API disabled — owner login or admin token required";return;}
     var lines=d.lines||[];
     $("logBox").textContent=lines.length?lines.join("\n"):"(empty "+d.file+")";
   });
@@ -652,8 +647,8 @@ function loadLogs(){
 function loadProcesses(){
   api("/admin/processes").then(function(r){
     var d=r.doc||{};
-    if(r.status===403){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>admin token required or wrong</td></tr>";return;}
-    if(r.status===404){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>admin API disabled (GATEWAY_ADMIN_TOKEN not set)</td></tr>";return;}
+    if(r.status===403){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>forbidden — owner login or admin token required</td></tr>";return;}
+    if(r.status===404){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>admin API disabled — owner login or admin token required</td></tr>";return;}
     window._procs=d.processes||[];
     renderProcTable();
   });
@@ -676,26 +671,34 @@ function saveToken(){localStorage.setItem(TKEY,$("tokIn").value.trim());toast("t
 function clearToken(){localStorage.removeItem(TKEY);$("tokIn").value="";toast("token cleared",true);refreshAdminUsers();}
 function refreshStatus(){return fetch("/api/status").then(function(r){return r.json();}).then(function(s){window._status=s;renderStatus(s);});}
 function loadPanelAdmin(){
-  if(!token()){$("pBody").innerHTML="<tr><td colspan='6' class='sub'>admin token required</td></tr>";
-    $("psBody").innerHTML="";return;}
   api("/admin/panel/users").then(function(r){
     if(r.status!==200){$("pBody").innerHTML="<tr><td colspan='6' class='sub'>HTTP "+r.status+"</td></tr>";return;}
     var body="";
     (r.doc.users||[]).forEach(function(u){
-      body+="<tr><td><b class='mono'>"+esc(u.username)+"</b></td><td>"+esc(u.plan_label)+
+      var actions;
+      if(u.is_owner){
+        actions="<span class='tag ok'>Owner</span> <span class='sub'>unlimited · protected</span>"+
+          (u.twofa_enabled?" <button class='btn dng' onclick='resetPanel2fa(\""+esc(u.username)+"\")'>Reset 2FA</button>":"");
+      }else{
+        actions="<select class='inp' style='width:auto;display:inline-block' id='plan-"+esc(u.username)+"'>"+
+        ["free","starter","premium","plus"].map(function(pl){
+          return "<option value='"+pl+"'"+(u.stored_plan===pl?" selected":"")+">"+pl+"</option>";}).join("")+
+        "</select> <input class='inp' style='width:70px;display:inline-block' type='number' min='1' value='30' title='days' id='days-"+esc(u.username)+"'>"+
+        " <button class='btn pr' onclick='setPanelPlan(\""+esc(u.username)+"\")'>Set plan</button> "+
+        "<button class='btn "+(u.suspended?"":"dng")+"' onclick='suspendPanelUser(\""+esc(u.username)+"\","+(u.suspended?"false":"true")+")'>"+
+        (u.suspended?"Unsuspend":"Suspend")+"</button> "+
+        (u.twofa_enabled?"<button class='btn dng' onclick='resetPanel2fa(\""+esc(u.username)+"\")'>Reset 2FA</button> ":"")+
+        "<button class='btn dng' onclick='deletePanelUser(\""+esc(u.username)+"\")'>Delete user</button>";
+      }
+      body+="<tr><td><b class='mono'>"+esc(u.username)+"</b>"+
+        (u.is_owner?" <span class='tag ok'>Owner</span>":"")+
+        (u.created_at?"<div class='sub'>since "+esc(String(u.created_at).slice(0,10))+"</div>":"")+"</td><td>"+esc(u.plan_label)+
         (u.plan_expires?"<div class='sub'>expires "+new Date(u.plan_expires*1000).toLocaleDateString()+"</div>":"")+"</td>"+
         "<td class='mono'>"+u.servers_used+"/"+u.limits.servers+" servers</td>"+
         "<td class='mono'>"+fmtBytes(u.usage_bytes)+" / "+u.limits.quota_mb+" MB</td>"+
         "<td>"+(u.suspended?"<span class='tag bad'>suspended</span>":"<span class='tag ok'>active</span>")+
-        (u.twofa_enabled?" <span class='tag ok'>2FA</span>":"")+"</td>"+
-        "<td style='white-space:nowrap'><select class='inp' style='width:auto;display:inline-block' id='plan-"+esc(u.username)+"'>"+
-        ["free","starter","premium","plus"].map(function(pl){
-          return "<option value='"+pl+"'"+(u.stored_plan===pl?" selected":"")+">"+pl+"</option>";}).join("")+
-        "</select> <button class='btn pr' onclick='setPanelPlan(\""+esc(u.username)+"\")'>Set plan</button> "+
-        "<button class='btn "+(u.suspended?"":"dng")+"' onclick='suspendPanelUser(\""+esc(u.username)+"\","+(u.suspended?"false":"true")+")'>"+
-        (u.suspended?"Unsuspend":"Suspend")+"</button> "+
-        (u.twofa_enabled?"<button class='btn dng' onclick='resetPanel2fa(\""+esc(u.username)+"\")'>Reset 2FA</button>":"")+
-        "</td></tr>";
+        (u.twofa_enabled?" <span class='tag ok'>2FA</span>":" <span class='sub'>no 2FA</span>")+"</td>"+
+        "<td style='white-space:nowrap'>"+actions+"</td></tr>";
     });
     $("pBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no panel users yet</td></tr>";
   });
@@ -713,8 +716,14 @@ function loadPanelAdmin(){
 }
 function setPanelPlan(name){
   var plan=$("plan-"+name).value;
-  api("/admin/panel/users/plan","POST",{username:name,plan:plan,days:30}).then(function(r){
-    toast(r.doc.ok?name+" -> "+plan+" (30 days)":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
+  var days=parseInt(($("days-"+name)||{}).value||"30",10)||30;
+  api("/admin/panel/users/plan","POST",{username:name,plan:plan,days:days}).then(function(r){
+    toast(r.doc.ok?name+" -> "+plan+" ("+days+" days)":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
+}
+function deletePanelUser(name){
+  if(!confirm("Delete panel user '"+name+"' completely?\nTheir bot servers are stopped and workspaces deleted, sessions revoked, and their SSH account removed (home data folder kept). This cannot be undone."))return;
+  api("/admin/panel/users/delete","POST",{username:name,confirm:true}).then(function(r){
+    toast(r.doc.ok?(r.doc.note||name+" deleted"):(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();refreshAdminUsers();});
 }
 function suspendPanelUser(name,suspended){
   if(!confirm((suspended?"Suspend":"Unsuspend")+" panel user '"+name+"'?"))return;
@@ -790,7 +799,7 @@ def render_admin(status: dict) -> str:
           <button class="btn pr" onclick="saveToken()" style="flex:1">Save</button>
           <button class="btn" onclick="clearToken()">Clear</button>
         </div>
-        <div class="sub" style="font-size:11.5px;margin-top:8px;line-height:1.5">Stored only in this browser (localStorage). Never shown on the public page.</div>
+        <div class="sub" style="font-size:11.5px;margin-top:8px;line-height:1.5">Optional if you are logged in as panel owner — owner session controls everything. Token is stored only in this browser (localStorage).</div>
       </div>
       <div style="margin-top:16px;border-top:1px solid var(--line);padding-top:12px">
         <span class="tag ok" id="sidePill">…</span>
@@ -850,7 +859,7 @@ def render_admin(status: dict) -> str:
           <h2>Panel users (VPS + bot hosting)</h2>
           <table class="t"><thead><tr><th>User</th><th>Plan</th><th>Servers</th><th>Storage</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="pBody"></tbody></table>
-          <div class="sub" style="margin-top:10px">Set plan activates a paid plan for 30 days (manual payment). Suspend blocks login, stops bot servers and revokes sessions. Reset 2FA clears a locked-out user's authenticator + recovery codes and revokes sessions.</div>
+          <div class="sub" style="margin-top:10px">Owner (first registered user, or PANEL_OWNER_USERNAMES) has the unlimited Owner plan, full admin control from their panel login, and cannot be suspended, plan-set or deleted. Set plan activates a paid plan for the chosen days (manual payment). Suspend blocks login, stops bot servers and revokes sessions. Reset 2FA clears a locked-out user's authenticator + recovery codes and revokes sessions. Delete user stops/deletes their bot servers and workspaces, removes their SSH account (home data kept) and revokes sessions.</div>
         </div>
         <div class="card2">
           <h2>Panel servers</h2>

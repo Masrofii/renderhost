@@ -1257,15 +1257,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def _admin_auth(self) -> int | None:
         """None when authorized; otherwise the HTTP status to answer with.
 
+        Authorized by either the GATEWAY_ADMIN_TOKEN header or a logged-in
+        panel owner session. Cookie-authenticated mutations also require
+        the X-Panel-Request CSRF header (token auth is unchanged).
+        Non-owner panel users -> 403. No owner session and
         GATEWAY_ADMIN_TOKEN unset -> 404 (hide the endpoints), bad token -> 403.
         """
         expected = os.environ.get("GATEWAY_ADMIN_TOKEN", "")
+        got = self.headers.get("X-Admin-Token", "")
+        if expected and got and hmac.compare_digest(
+                got.encode("utf-8"), expected.encode("utf-8")):
+            return None
+        name = self._panel_user()
+        if name:
+            if self.server.runtime.panel.is_owner(name):
+                if getattr(self, "command", "GET") in ("POST", "DELETE", "PUT", "PATCH") \
+                        and self.headers.get("X-Panel-Request") != "1":
+                    return 403
+                return None
+            return 403
         if not expected:
             return 404
-        got = self.headers.get("X-Admin-Token", "")
-        if not hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8")):
-            return 403
-        return None
+        return 403
 
     def _admin_unauthorized(self, code: int) -> None:
         self._json(code, {"error": "forbidden" if code == 403 else "not found"})
@@ -1518,6 +1531,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     code, obj = panel.admin_suspend(payload)
                 elif parsed.path == "/admin/panel/users/reset-2fa":
                     code, obj = panel.admin_reset_2fa(payload)
+                elif parsed.path == "/admin/panel/users/delete":
+                    code, obj = panel.admin_delete_user(payload)
                 else:
                     m = __import__("re").match(r"^/admin/panel/servers/([a-f0-9]+)/(stop|delete)$", parsed.path)
                     if not m:
