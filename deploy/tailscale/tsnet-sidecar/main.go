@@ -3,7 +3,7 @@
 // It joins your NORMAL Tailscale account (no TIAAB / coordination server, no
 // tagged node / ACL requirement) and opens a PLAIN tailnet TCP listener on the
 // node's own address at the configured port, forwarding each connection to the
-// local sshd relay on 127.0.0.1:2222.
+// local sshd on 127.0.0.1:22 (gateway.py SSH_PORT).
 //
 // Userspace (tsnet) needs no TUN / CAP_NET_ADMIN, so it runs in a Render
 // container as the isolated non-root `admin` account.
@@ -17,7 +17,7 @@
 //   TS_AUTH_KEY        (required) Tailscale auth key for your account.
 //   TS_HOSTNAME        default "ssh-commandor"
 //   TS_SERVICE_PORT    default "2222"  (tailnet port the listener binds)
-//   TS_FORWARD_TARGET  default "127.0.0.1:2222" (the local sshd relay)
+//   TS_FORWARD_TARGET  default "127.0.0.1:22" (the local sshd)
 //   TSNET_DIR          default "/data/tsnet-gw" if /data exists else "$HOME/.tsnet-gw"
 //   TS_CONTROL_URL     optional; EMPTY = your normal Tailscale cloud account.
 package main
@@ -82,7 +82,7 @@ func main() {
 	if err != nil || port < 1 || port > 65535 {
 		log.Fatalf("invalid TS_SERVICE_PORT %q", envOr("TS_SERVICE_PORT", "2222"))
 	}
-	target := envOr("TS_FORWARD_TARGET", "127.0.0.1:2222")
+	target := envOr("TS_FORWARD_TARGET", "127.0.0.1:22")
 	controlURL := os.Getenv("TS_CONTROL_URL") // empty => your normal Tailscale account
 
 	srv := &tsnet.Server{

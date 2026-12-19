@@ -1,7 +1,7 @@
 # Tailscale relay — replace the Cloudflare Access SSH relay
 
 Goal: drop the `cloudflared access ssh` relay and reach the isolated gateway SSH
-on **127.0.0.1:2222** over a **Tailscale tailnet** instead. No per-device
+(sshd on **127.0.0.1:22**, tailnet listener on **2222**) over a **Tailscale tailnet** instead. No per-device
 Cloudflare Access client cert; one free tailnet.
 
 ## What changes
@@ -47,7 +47,7 @@ userspace sidecar** (`tsnet-sidecar/main.go`), which needs no TUN/`CAP_NET_ADMIN
 - It joins your **normal Tailscale account** with `TS_AUTH_KEY` (no TIAAB /
   coordination server — `TS_CONTROL_URL` stays empty).
 - It opens a **plain tailnet TCP listener** (`tsnet.Listen("tcp", ":2222")`) and
-  **forwards it to `127.0.0.1:2222`** (your local sshd relay). Plain `Listen`
+  **forwards it to `127.0.0.1:22`** (your local sshd; gateway.py `SSH_PORT`). Plain `Listen`
   needs **no tagged node / no ACL tag** (unlike `ListenService`). Any peer on the
   same tailnet reaches it directly.
 - **Source-only:** the binary is **not** committed. A **multi-stage Dockerfile**
@@ -86,7 +86,7 @@ only stops the SSH-via-Cloudflare relay; the next deploy restarts it.
 ## Files
 - `install-tailscale.sh`   — (box/VM) TUN kernel form: join tailnet, write sshd:2222, add key
 - `add-public-key.sh`      — append `PUBLIC_KEY` to the isolated account's authorized_keys
-- `tsnet-sidecar/main.go`  — (PaaS) userspace relay: plain `Listen("tcp",":2222")` → forward to 127.0.0.1:2222 (no tags)
+- `tsnet-sidecar/main.go`  — (PaaS) userspace relay: plain `Listen("tcp",":2222")` → forward to 127.0.0.1:22 (no tags)
 - `tsnet-sidecar/go.mod` + `go.sum` — pinned to `tailscale.com` (source-only build input)
 - `build-tsnet.sh`         — local cross-compile helper (optional; the Docker build stage does this in-image)
 - `run-tsnet.sh`           — start/ensure the sidecar (idempotent, PID+log in `$TSNET_DIR`)

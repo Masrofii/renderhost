@@ -64,6 +64,10 @@ def users_config_path() -> str:
     return os.path.join(config_dir(), "users.json")
 
 
+def signup_requests_path() -> str:
+    return os.path.join(config_dir(), "signup_requests.json")
+
+
 def health_file() -> str:
     return os.path.join(state_dir(), "health.json")
 
@@ -346,6 +350,128 @@ def admin_delete_error(name, env_names, file_users, merged_count: int) -> tuple[
     if merged_count <= 1:
         return ("cannot remove the last configured user", 409)
     return None
+
+
+# --------------------------------------------------------------------------- signup requests
+# Public signup is a *request* only: nothing here creates an account. An admin
+# approves a pending request, which then goes through the normal admin upsert.
+SIGNUP_MAX_QUOTA_MB = 256
+SIGNUP_MAX_PENDING = 100
+SIGNUP_MAX_KEYS = 3
+SIGNUP_MAX_KEY_CHARS = 4096
+
+
+def _pubkey_id(line: str) -> str:
+    parts = str(line).split()
+    return (parts[0] + ":" + parts[1]) if len(parts) >= 2 else str(line)
+
+
+def read_signup_requests() -> list[dict]:
+    raw = read_json(signup_requests_path(), [])
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip().lower()
+        keys = normalize_pubkeys(item.get("pubkeys"))
+        if not valid_username(name) or not keys:
+            continue
+        try:
+            quota = int(item.get("quota_mb") or min(default_quota_mb(), SIGNUP_MAX_QUOTA_MB))
+        except (TypeError, ValueError):
+            quota = min(default_quota_mb(), SIGNUP_MAX_QUOTA_MB)
+        out.append({
+            "name": name,
+            "pubkeys": keys[:SIGNUP_MAX_KEYS],
+            "quota_mb": max(1, min(quota, SIGNUP_MAX_QUOTA_MB)),
+            "created_at": str(item.get("created_at") or ""),
+            "status": "pending",
+        })
+    return sorted(out, key=lambda r: (r["created_at"], r["name"]))
+
+
+def write_signup_requests(requests: list[dict]) -> None:
+    os.makedirs(config_dir(), exist_ok=True)
+    atomic_write_json(signup_requests_path(), requests, mode=0o600)
+
+
+def validate_signup_request(payload, existing_users: dict,
+                            pending: list[dict]) -> tuple[dict | None, tuple[str, int] | None]:
+    """Validate a public signup request. Returns (entry, None) or (None, (msg, code))."""
+    if not isinstance(payload, dict):
+        return None, ("payload must be a JSON object", 400)
+    name = str(payload.get("name") or payload.get("username") or "").strip().lower()
+    if not valid_username(name):
+        return None, ("invalid username (lowercase a-z0-9_- , no reserved names)", 400)
+    if name in (existing_users or {}):
+        return None, ("username is already taken", 409)
+    if any(r.get("name") == name for r in pending):
+        return None, ("a signup request for this username is already pending", 409)
+    if len(pending) >= SIGNUP_MAX_PENDING:
+        return None, ("too many pending signup requests; try again later", 429)
+    raw_keys = None
+    for kk in ("pubkeys", "pubkey", "keys", "key"):
+        if kk in payload:
+            raw_keys = payload[kk]
+            break
+    raw_text = raw_keys if isinstance(raw_keys, str) else json.dumps(raw_keys or "")
+    if len(raw_text) > SIGNUP_MAX_KEY_CHARS:
+        return None, (f"public key input too large (max {SIGNUP_MAX_KEY_CHARS} chars)", 400)
+    keys = normalize_pubkeys(raw_keys)
+    if not keys:
+        return None, ("at least one valid SSH public key is required", 400)
+    if len(keys) > SIGNUP_MAX_KEYS:
+        return None, (f"at most {SIGNUP_MAX_KEYS} public keys per request", 400)
+    taken = {_pubkey_id(k) for entry in (existing_users or {}).values()
+             for k in normalize_pubkeys((entry or {}).get("pubkeys"))}
+    taken |= {_pubkey_id(k) for r in pending for k in r.get("pubkeys", [])}
+    if any(_pubkey_id(k) in taken for k in keys):
+        return None, ("this public key is already registered or pending", 409)
+    quota_raw = payload.get("quota_mb", payload.get("quota"))
+    if quota_raw in (None, ""):
+        quota = min(default_quota_mb(), SIGNUP_MAX_QUOTA_MB)
+    else:
+        try:
+            quota = int(quota_raw)
+        except (TypeError, ValueError):
+            return None, ("quota_mb must be an integer", 400)
+        if not (1 <= quota <= SIGNUP_MAX_QUOTA_MB):
+            return None, (f"quota_mb must be between 1 and {SIGNUP_MAX_QUOTA_MB}", 400)
+    return {"name": name, "pubkeys": keys, "quota_mb": quota,
+            "created_at": iso_time(), "status": "pending"}, None
+
+
+def create_signup_request(payload, existing_users: dict | None = None) -> tuple[int, dict]:
+    if existing_users is None:
+        existing_users = merged_users_config()
+    pending = read_signup_requests()
+    entry, err = validate_signup_request(payload, existing_users, pending)
+    if err:
+        return err[1], {"ok": False, "error": err[0]}
+    pending.append(entry)
+    write_signup_requests(pending)
+    return 201, {"ok": True, "status": "pending", "user": entry["name"],
+                 "message": "signup request received; an admin must approve it before you can log in"}
+
+
+def get_signup_request(name: str) -> dict | None:
+    name = str(name or "").strip().lower()
+    for req in read_signup_requests():
+        if req["name"] == name:
+            return req
+    return None
+
+
+def remove_signup_request(name: str) -> bool:
+    name = str(name or "").strip().lower()
+    pending = read_signup_requests()
+    kept = [r for r in pending if r["name"] != name]
+    if len(kept) == len(pending):
+        return False
+    write_signup_requests(kept)
+    return True
 
 
 def quota_for_user(username: str) -> int:
@@ -864,6 +990,23 @@ def collect_resources() -> dict:
     }
 
 
+def tsnet_address() -> dict:
+    """Connect address written by the tsnet sidecar ($TSNET_DIR/fqdn.txt:
+    line 1 MagicDNS name/IP, line 2 tailnet port). {} until it has joined."""
+    base = os.environ.get("TSNET_DIR", "").strip() or os.path.join(data_dir(), "tsnet-gw")
+    try:
+        with open(os.path.join(base, "fqdn.txt"), encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+    except OSError:
+        return {}
+    if not lines or not re.fullmatch(r"[A-Za-z0-9._-]+", lines[0]):
+        return {}
+    port = 2222
+    if len(lines) > 1 and lines[1].isdigit() and 1 <= int(lines[1]) <= 65535:
+        port = int(lines[1])
+    return {"address": lines[0], "port": port}
+
+
 def collect_status_offline(username: str | None = None) -> dict:
     """Build a status payload from persisted state files (used by MOTD / CLI).
 
@@ -913,6 +1056,7 @@ def collect_status_offline(username: str | None = None) -> dict:
         "network": net,
         "resources": resources,
         "users": user_stats,
+        "relay": {"tsnet": tsnet_address()},
         "health": health,
         "host_key_fingerprint": health.get("host_key_fingerprint") or read_pid_fingerprint(),
         "current_user": username,

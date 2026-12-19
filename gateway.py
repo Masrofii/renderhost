@@ -737,6 +737,39 @@ class GatewayRuntime:
         self.log(f"ADMIN delete user={name} (home data kept at {C.user_home(name)})")
         return 200, {"ok": True, "user": name, "home_kept": True}
 
+    # ------------------------------------------------------------------ signup requests
+    def signup_request(self, payload: dict) -> tuple[int, dict]:
+        with self.lock:
+            code, obj = C.create_signup_request(payload)
+        if obj.get("ok"):
+            self.log(f"SIGNUP request pending user={obj.get('user')}")
+        return code, obj
+
+    def admin_list_signup_requests(self) -> dict:
+        with self.lock:
+            requests = C.read_signup_requests()
+        return {"requests": requests, "count": len(requests)}
+
+    def admin_signup_decide(self, name: str, approve: bool) -> tuple[int, dict]:
+        name = str(name or "").strip().lower()
+        if not C.valid_username(name):
+            return 400, {"ok": False, "error": "invalid username"}
+        with self.lock:
+            req = C.get_signup_request(name)
+            if req is None:
+                return 404, {"ok": False, "error": "no pending signup request for this username"}
+            if not approve:
+                C.remove_signup_request(name)
+                self.log(f"ADMIN signup rejected user={name}")
+                return 200, {"ok": True, "user": name, "status": "rejected"}
+            code, obj = self.admin_user_upsert(
+                {"name": name, "pubkeys": req["pubkeys"], "quota_mb": req["quota_mb"]})
+            if code != 200 or not obj.get("ok"):
+                return code, obj  # keep the request pending so the admin can retry/fix
+            C.remove_signup_request(name)
+        self.log(f"ADMIN signup approved user={name}")
+        return 200, {"ok": True, "user": name, "status": "approved"}
+
     def admin_processes(self) -> dict:
         procs = C.list_processes()
         markers = ("sshd", "cloudflared", "gateway.py", "tailscaled")
@@ -1033,7 +1066,8 @@ class GatewayRuntime:
                 "funnel": bool(ts_comp.get("funnel")),
                 "address": ts_comp.get("address"),
                 "funnel_port": tailscale_funnel_port(),
-            }
+            },
+            "tsnet": C.tsnet_address(),
         }
         user_stats = []
         for name, entry in users.items():
@@ -1197,7 +1231,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 page = gwweb.render_html(runtime.build_status())
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
                            extra={"Content-Security-Policy":
-                                  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:"})
+                                  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; img-src data:"})
                 return
             if path == "/motd":
                 text = gwweb.render_motd(runtime.build_status(), color=False, user=None)
@@ -1215,6 +1249,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self._admin_unauthorized(code)
                     return
                 self._json(200, runtime.admin_list_users())
+                return
+            if path == "/admin/signup-requests":
+                code = self._admin_auth()
+                if code:
+                    self._admin_unauthorized(code)
+                    return
+                self._json(200, runtime.admin_list_signup_requests())
                 return
             if path == "/admin/logs":
                 code = self._admin_auth()
@@ -1249,52 +1290,92 @@ class GatewayHandler(BaseHTTPRequestHandler):
             runtime.log(f"HTTP GET error path={path}: {exc}")
             self._json(500, {"error": "internal error"})
 
-    def do_POST(self):
-        runtime: GatewayRuntime = self.server.runtime
-        parsed = urllib.parse.urlsplit(self.path)
-        if parsed.path != "/admin/repair" and parsed.path != "/admin/users":
-            self._json(404, {"ok": False, "error": "not found"})
-            return
-        code = self._admin_auth()
-        if code:
-            self._admin_unauthorized(code)
-            return
-        if parsed.path == "/admin/users":
-            try:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-            except ValueError:
-                length = 0
-            if length <= 0 or length > 65536:
-                self._json(400, {"ok": False, "error": "expected a JSON body (<= 64 KB)"})
-                return
-            try:
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                self._json(400, {"ok": False, "error": "invalid JSON"})
-                return
-            if not isinstance(payload, dict):
-                self._json(400, {"ok": False, "error": "payload must be a JSON object"})
-                return
-            status_code, obj = runtime.admin_user_upsert(payload)
-            self._json(status_code, obj)
-            return
-        qs = urllib.parse.parse_qs(parsed.query)
-        component = (qs.get("component") or [""])[0]
+    def _read_payload(self, max_bytes: int) -> dict | None:
+        """Read a JSON or form-urlencoded body; sends the error itself, None on failure."""
         try:
             length = int(self.headers.get("Content-Length", "0") or "0")
         except ValueError:
             length = 0
-        if length > 0 and length <= 4096:
+        if length <= 0 or length > max_bytes:
+            self._json(400, {"ok": False, "error": f"expected a body (<= {max_bytes // 1024} KB)"})
+            return None
+        try:
+            raw = self.rfile.read(length).decode("utf-8")
+        except UnicodeDecodeError:
+            self._json(400, {"ok": False, "error": "invalid body encoding"})
+            return None
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype == "application/x-www-form-urlencoded":
+            return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            self._json(400, {"ok": False, "error": "invalid JSON"})
+            return None
+        if not isinstance(payload, dict):
+            self._json(400, {"ok": False, "error": "payload must be a JSON object"})
+            return None
+        return payload
+
+    def do_POST(self):
+        runtime: GatewayRuntime = self.server.runtime
+        parsed = urllib.parse.urlsplit(self.path)
+        try:
+            if parsed.path == "/signup":
+                payload = self._read_payload(8192)
+                if payload is None:
+                    return
+                status_code, obj = runtime.signup_request(payload)
+                self._json(status_code, obj)
+                return
+            if parsed.path not in ("/admin/repair", "/admin/users",
+                                   "/admin/signup-requests/approve",
+                                   "/admin/signup-requests/reject"):
+                self._json(404, {"ok": False, "error": "not found"})
+                return
+            code = self._admin_auth()
+            if code:
+                self._admin_unauthorized(code)
+                return
+            if parsed.path == "/admin/users":
+                payload = self._read_payload(65536)
+                if payload is None:
+                    return
+                status_code, obj = runtime.admin_user_upsert(payload)
+                self._json(status_code, obj)
+                return
+            if parsed.path.startswith("/admin/signup-requests/"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                name = (qs.get("name") or [""])[0]
+                if not name:
+                    payload = self._read_payload(4096)
+                    if payload is None:
+                        return
+                    name = str(payload.get("name") or payload.get("username") or "")
+                status_code, obj = runtime.admin_signup_decide(
+                    name, approve=parsed.path.endswith("/approve"))
+                self._json(status_code, obj)
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            component = (qs.get("component") or [""])[0]
             try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                if isinstance(body, dict) and body.get("component"):
-                    component = str(body["component"])
-            except Exception:
-                pass
-        ok, message = runtime.admin_repair(component)
-        self._json(200 if ok else 409, {"ok": ok, "component": component, "message": message})
-        if ok:
-            runtime.log(f"admin repair endpoint: {message}")
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            if length > 0 and length <= 4096:
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if isinstance(body, dict) and body.get("component"):
+                        component = str(body["component"])
+                except Exception:
+                    pass
+            ok, message = runtime.admin_repair(component)
+            self._json(200 if ok else 409, {"ok": ok, "component": component, "message": message})
+            if ok:
+                runtime.log(f"admin repair endpoint: {message}")
+        except Exception as exc:
+            runtime.log(f"HTTP POST error path={parsed.path}: {exc}")
+            self._json(500, {"ok": False, "error": "internal error"})
 
     def do_DELETE(self):
         runtime: GatewayRuntime = self.server.runtime

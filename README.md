@@ -22,9 +22,17 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   update/delete rewrites the persistent `users.json`, syncs Linux accounts,
   regenerates `sshd_config` and restarts sshd. Deletion refuses env-managed and
   last users and keeps the user's data folder.
-- **Optional Tailscale relay** (`TAILSCALE_AUTHKEY`): userspace `tailscaled` +
-  Tailscale Funnel expose sshd on the node's `*.ts.net` address (port 443) so
-  Termius/any client can connect directly with no local `cloudflared` listener.
+- **Signup requests**: public “Get an account” form / `POST /signup`
+  (`{name, pubkey, quota_mb?}`, quota capped at 256 MB) stores a *pending*
+  request in `config/signup_requests.json` — it never creates an account by
+  itself. Admin reviews via `GET /admin/signup-requests` (or the admin page)
+  and `POST /admin/signup-requests/approve|reject` (`X-Admin-Token`); approve
+  creates the user through the normal admin upsert path.
+- **Optional Tailscale direct connect** (`TS_AUTH_KEY`): the tsnet sidecar
+  baked into the image joins your tailnet as `ssh-commandor`, listens on
+  tailnet port 2222 and forwards to sshd on 127.0.0.1:22, so any client on
+  the same tailnet connects with `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net`
+  — no local `cloudflared`. The homepage shows the real node name once joined.
 
 ## Environment variables
 
@@ -33,7 +41,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `TUNNEL_TOKEN` | yes | Cloudflare Tunnel token for the gateway tunnel |
 | `GATEWAY_USERS` | yes | JSON: `{"admin":{"pubkeys":["ssh-ed25519 AAAA..."],"quota_mb":128}}` |
 | `GATEWAY_ADMIN_TOKEN` | optional | Enables the admin API + `/admin` actions: `GET/POST/DELETE /admin/users`, `GET /admin/logs`, `POST /admin/repair` (`X-Admin-Token` header, `component=sshd|cloudflared|tailscale`), `GET /admin/diagnostics` |
-| `TAILSCALE_AUTHKEY` | optional | Tailscale auth key; enables the optional tailscale relay component (direct Termius access via Tailscale Funnel) |
+| `TS_AUTH_KEY` | optional | Tailscale auth key for the tsnet sidecar baked into the image; enables direct connect `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net` (sidecar forwards to sshd :22). This is the one to set on Render |
+| `TAILSCALE_AUTHKEY` | optional | Legacy Funnel relay in gateway.py (needs tailscaled, not in the image). Do not set both this and `TS_AUTH_KEY` |
 | `TAILSCALE_FUNNEL_PORT` | no | Node port exposed by Tailscale Funnel (default 22 = sshd) |
 | `TAILSCALE_FUNNEL_ARGS` | no | Extra args appended to `tailscale funnel` (e.g. `--tcp` for raw TCP/SSH on port 443) |
 | `HEALTH_INTERVAL_SEC` | no | Deep health check interval (default 60) |

@@ -241,6 +241,9 @@ def render_html(status: dict) -> str:
     v4_all = "  ·  ".join(edge_v4) if edge_v4 else "DNS A lookup pending"
     cont_v6_txt = ", ".join(cont_v6) if cont_v6 else "none (IPv4-only container)"
     fp = status.get("host_key_fingerprint") or "(starting)"
+    tsnet = ((status.get("relay") or {}).get("tsnet") or {})
+    ts_host = tsnet.get("address") or "ssh-commandor.<your-tailnet>.ts.net"
+    ts_port = tsnet.get("port") or 2222
 
     user_cards = []
     for u in users:
@@ -308,7 +311,14 @@ def render_html(status: dict) -> str:
     <div class="card">
       <h2>SSH connection <span class="ar">· طريقة الاتصال</span></h2>
       <div style="font-size:13px;color:var(--muted);line-height:1.7">
-        Client needs <span class="mono" style="color:#a5f3fc">cloudflared</span> (Cloudflare Tunnel). Run:
+        <strong style="color:var(--txt)">Tailscale direct (recommended, no cloudflared on your PC):</strong>
+        install Tailscale on your PC/phone, sign in to the same tailnet as the
+        gateway, then connect straight to the gateway node:
+      </div>
+      <pre class="cmd">ssh -p {_esc(ts_port)} &lt;username&gt;@{_esc(ts_host)}</pre>
+      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
+        <strong style="color:var(--txt)">Cloudflare fallback:</strong>
+        client needs <span class="mono" style="color:#a5f3fc">cloudflared</span> (Cloudflare Tunnel). Run:
       </div>
       <pre class="cmd" id="sshcmd">{_esc(cmd)}</pre>
       <button class="copy" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('sshcmd').innerText);this.innerText='Copied ✓';setTimeout(()=>this.innerText='Copy command',1400)">Copy command</button>
@@ -318,6 +328,34 @@ def render_html(status: dict) -> str:
       </div>
       <span class="lbl">Host key fingerprint</span>
       <div class="addr" style="font-size:12px">{_esc(fp)}</div>
+    </div>
+
+    <div class="card">
+      <h2>Get an account <span class="ar">· طلب حساب</span></h2>
+      <div class="sub" style="line-height:1.7;margin-bottom:10px">
+        Request an isolated SSH account with your public key. This only sends a
+        request — an admin must approve it before you can log in. SSH key only,
+        no passwords, no root. Generate a key with
+        <span class="mono" style="color:#a5f3fc">ssh-keygen -t ed25519</span> and paste the
+        <span class="mono">.pub</span> line below (never your private key).
+      </div>
+      <form id="signupForm" method="post" action="/signup">
+        <span class="lbl" style="margin-top:0">Username</span>
+        <input id="suName" class="inp" name="name" pattern="[a-z_][a-z0-9_-]{{0,31}}"
+               title="lowercase letters/digits/_/-" placeholder="e.g. dev_user" required
+               style="margin-top:6px" autocomplete="username">
+        <span class="lbl">SSH public key</span>
+        <textarea id="suKey" class="inp" name="pubkey" required maxlength="4096"
+                  placeholder="ssh-ed25519 AAAA... you@host" style="margin-top:6px"></textarea>
+        <span class="lbl">Quota request (MB, optional, max {_esc(C.SIGNUP_MAX_QUOTA_MB)})</span>
+        <input id="suQuota" class="inp" name="quota_mb" type="number" min="1"
+               max="{_esc(C.SIGNUP_MAX_QUOTA_MB)}" placeholder="default"
+               style="margin-top:6px;max-width:180px">
+        <div style="margin-top:12px">
+          <button type="submit" class="btn pr" id="suSubmit">Request account</button>
+        </div>
+        <div id="suMsg" class="msg" role="status"></div>
+      </form>
     </div>
 
     <div class="card">
@@ -359,7 +397,30 @@ def render_html(status: dict) -> str:
     Open-source trust: verify the host key fingerprint on first connect. · <a href="/admin" style="color:var(--accent)">Admin manager</a>
   </div>
 </div>
-<script>setTimeout(function(){{location.reload();}},15000);</script>
+<script>
+var suDirty=false;
+document.getElementById('signupForm').addEventListener('input',function(){{suDirty=true;}});
+document.getElementById('signupForm').addEventListener('submit',function(e){{
+  e.preventDefault();
+  var msg=document.getElementById('suMsg'),btn=document.getElementById('suSubmit');
+  var body={{name:document.getElementById('suName').value.trim().toLowerCase(),
+             pubkey:document.getElementById('suKey').value.trim()}};
+  var q=document.getElementById('suQuota').value.trim();
+  if(q)body.quota_mb=parseInt(q,10);
+  btn.disabled=true;msg.className='msg';msg.textContent='Sending request…';
+  fetch('/signup',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}})
+    .then(function(r){{return r.json().catch(function(){{return{{}};}}).then(function(j){{return{{s:r.status,j:j}};}});}})
+    .then(function(x){{
+      btn.disabled=false;
+      if(x.s===201&&x.j.ok){{msg.className='msg ok';
+        msg.textContent='✓ Request received for '+x.j.user+' — pending admin approval. You can log in once the admin approves it.';
+        document.getElementById('signupForm').reset();suDirty=false;}}
+      else{{msg.className='msg err';msg.textContent='✗ '+(x.j.error||('HTTP '+x.s));}}
+    }})
+    .catch(function(){{btn.disabled=false;msg.className='msg err';msg.textContent='✗ network error, try again';}});
+}});
+setTimeout(function(){{if(!suDirty)location.reload();}},15000);
+</script>
 """
     return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -454,6 +515,7 @@ function renderStatus(s){
   $("connBody").innerHTML=conn;
 }
 function refreshAdminUsers(){
+  loadSignupRequests();
   if(!token()){
     $("uNote").innerHTML="<div class='user'><span class='tag bad'>admin token required</span> <span class='sub'>Enter the gateway admin token (GATEWAY_ADMIN_TOKEN) in the sidebar to manage users.</span></div>";
     $("uBody").innerHTML="";return;
@@ -479,6 +541,34 @@ function refreshAdminUsers(){
     });
     $("uBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no users</td></tr>";
     window._adminUsers=doc.users||[];
+  });
+}
+function loadSignupRequests(){
+  if(!token()){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>admin token required</td></tr>";return;}
+  api("/admin/signup-requests").then(function(r){
+    if(r.status===404){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>admin API disabled (GATEWAY_ADMIN_TOKEN not set)</td></tr>";return;}
+    if(r.status===403){$("sBody").innerHTML="<tr><td colspan='5' class='sub'>token rejected</td></tr>";return;}
+    if(r.status!==200)return;
+    var reqs=(r.doc||{}).requests||[];
+    var body="";
+    reqs.forEach(function(q){
+      body+="<tr><td><b class='mono'>"+esc(q.name)+"</b></td>"+
+        "<td class='mono'>"+q.quota_mb+" MB</td>"+
+        "<td class='mono' style='font-size:12px'>"+(q.pubkeys||[]).length+" key(s)</td>"+
+        "<td class='mono' style='font-size:12px'>"+esc(q.created_at||"—")+"</td>"+
+        "<td style='white-space:nowrap'>"+
+          "<button class='btn pr' onclick='decideSignup(\""+esc(q.name)+"\",true)'>Approve</button> "+
+          "<button class='btn dng' onclick='decideSignup(\""+esc(q.name)+"\",false)'>Reject</button></td></tr>";
+    });
+    $("sBody").innerHTML=body||"<tr><td colspan='5' class='sub'>no pending signup requests</td></tr>";
+  });
+}
+function decideSignup(name,approve){
+  if(!confirm((approve?"Approve":"Reject")+" signup request for '"+name+"'?"))return;
+  api("/admin/signup-requests/"+(approve?"approve":"reject"),"POST",{name:name}).then(function(r){
+    var d=r.doc||{};
+    if(r.status===200&&d.ok){toast(name+" "+d.status+(approve?" — sshd restarting (~1s)":""),true);loadSignupRequests();refreshAdminUsers();}
+    else setMsg("HTTP "+r.status+": "+(d.error||"failed"),false);
   });
 }
 function editUser(name){
@@ -674,6 +764,12 @@ def render_admin(status: dict) -> str:
           <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Keys</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="uBody"></tbody></table>
           <div class="sub" style="margin-top:10px">Delete keeps the user's data folder. Users from the GATEWAY_USERS env are managed in the Render dashboard, not here.</div>
+        </div>
+        <div class="card2">
+          <h2>Pending signup requests</h2>
+          <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Keys</th><th>Requested</th><th>Actions</th></tr></thead>
+          <tbody id="sBody"></tbody></table>
+          <div class="sub" style="margin-top:10px">Public “Get an account” requests land here. Approve creates the isolated account with the requested key/quota; reject discards the request.</div>
         </div>
       </section>
 

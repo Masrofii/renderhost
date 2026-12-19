@@ -12,9 +12,10 @@ set -euo pipefail
 #   TS_AUTH_KEY   required: Tailscale auth key for your normal account.
 #   TSNET_DIR     optional: persistent state dir (Render disk mount, e.g. /data/tsnet-gw).
 #   TS_HOSTNAME / TS_SERVICE_PORT / TS_FORWARD_TARGET / TSNET_BIN / TS_CONTROL_URL
-#   SSH_PORT      optional: local sshd relay port the sidecar forwards to (default 2222).
+#   SSH_PORT      optional: local sshd port the sidecar forwards to (default 22,
+#                 matching gateway.py SSH_PORT; the tailnet listener stays 2222).
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SSH_PORT="${SSH_PORT:-2222}"
+SSH_PORT="${SSH_PORT:-22}"
 
 # --- resolve the sidecar binary -------------------------------------------------
 TSNET_BIN="${TSNET_BIN:-$HERE/../bin/tsnet-gw-linux-amd64}"
@@ -32,7 +33,7 @@ LOGF="$TSNET_DIR/tsnet-gw.log"
 # --- idempotency ----------------------------------------------------------------
 if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
   echo "[run] tsnet-gw already running (pid $(cat "$PIDF"))."
-  [ -f "$TSNET_DIR/fqdn.txt" ] && echo "[run] connect: ssh -p ${TS_SERVICE_PORT:-$SSH_PORT} admin@$(head -1 "$TSNET_DIR/fqdn.txt")"
+  [ -f "$TSNET_DIR/fqdn.txt" ] && echo "[run] connect: ssh -p ${TS_SERVICE_PORT:-2222} admin@$(head -1 "$TSNET_DIR/fqdn.txt")"
   exit 0
 fi
 
@@ -40,7 +41,7 @@ fi
 : "${TS_AUTH_KEY:?ERROR: export TS_AUTH_KEY (Tailscale auth key) before starting the sidecar.}"
 
 export TS_HOSTNAME="${TS_HOSTNAME:-ssh-commandor}"
-export TS_SERVICE_PORT="${TS_SERVICE_PORT:-$SSH_PORT}"
+export TS_SERVICE_PORT="${TS_SERVICE_PORT:-2222}"
 export TS_FORWARD_TARGET="${TS_FORWARD_TARGET:-127.0.0.1:$SSH_PORT}"
 export TSNET_DIR
 

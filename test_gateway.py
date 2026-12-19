@@ -266,6 +266,109 @@ def main() -> int:
     check("admin page renders without relay block",
           "SSH Gateway Manager" in gwweb.render_admin(status))
 
+    # signup requests: validation, storage, duplicate guards, approve/reject
+    import base64 as _b64
+    def _mkkey(seed: bytes) -> str:
+        blob = _b64.b64encode(b"\x00\x00\x00\x0bssh-ed25519" + seed * 32).decode()
+        return f"ssh-ed25519 {blob} tester@host"
+    skey1, skey2, skey3 = _mkkey(b"\x01"), _mkkey(b"\x02"), _mkkey(b"\x03")
+    existing = {"admin": {"pubkeys": [key1], "quota_mb": 64}}
+    if os.path.isfile(C.signup_requests_path()):
+        os.remove(C.signup_requests_path())
+    code, obj = C.create_signup_request(
+        {"name": "Newbie", "pubkey": skey1, "quota_mb": 128}, existing_users=existing)
+    check("signup: valid request stored pending", code == 201 and obj["ok"]
+          and C.get_signup_request("newbie")["quota_mb"] == 128, f"{code} {obj}")
+    check("signup: request does not create a user",
+          "newbie" not in C.merged_users_config())
+    check("signup: duplicate pending username -> 409",
+          C.create_signup_request({"name": "newbie", "pubkey": skey2},
+                                  existing_users=existing)[0] == 409)
+    check("signup: duplicate pending key -> 409",
+          C.create_signup_request({"name": "other", "pubkey": skey1},
+                                  existing_users=existing)[0] == 409)
+    check("signup: existing username -> 409",
+          C.create_signup_request({"name": "admin", "pubkey": skey2},
+                                  existing_users=existing)[0] == 409)
+    check("signup: existing user's key -> 409",
+          C.create_signup_request({"name": "other", "pubkey": key1},
+                                  existing_users=existing)[0] == 409)
+    check("signup: reserved/invalid username -> 400",
+          C.create_signup_request({"name": "root", "pubkey": skey2},
+                                  existing_users=existing)[0] == 400
+          and C.create_signup_request({"name": "Bad Name", "pubkey": skey2},
+                                      existing_users=existing)[0] == 400)
+    check("signup: invalid/missing key -> 400",
+          C.create_signup_request({"name": "other", "pubkey": "garbage"},
+                                  existing_users=existing)[0] == 400
+          and C.create_signup_request({"name": "other"}, existing_users=existing)[0] == 400)
+    check("signup: quota above cap -> 400",
+          C.create_signup_request({"name": "other", "pubkey": skey2,
+                                   "quota_mb": C.SIGNUP_MAX_QUOTA_MB + 1},
+                                  existing_users=existing)[0] == 400)
+    check("signup: too many keys -> 400",
+          C.create_signup_request({"name": "other",
+                                   "pubkeys": [skey1, skey2, skey3, _mkkey(b"\x04")]},
+                                  existing_users=existing)[0] == 400)
+    check("signup: oversized key input -> 400",
+          C.create_signup_request({"name": "other", "pubkey": "x" * 5000},
+                                  existing_users=existing)[0] == 400)
+    # approve/reject through the runtime decision path (upsert stubbed: no sshd/root)
+    import threading as _threading
+    import gateway as G
+    rt = object.__new__(G.GatewayRuntime)
+    rt.lock = _threading.RLock()
+    rt.log = lambda msg: None
+    upserts = []
+    def _fake_upsert(payload):
+        upserts.append(payload)
+        return 200, {"ok": True, "user": payload["name"]}
+    rt.admin_user_upsert = _fake_upsert
+    code, obj = rt.admin_signup_decide("newbie", approve=True)
+    check("signup: approve upserts user and clears request",
+          code == 200 and obj["status"] == "approved"
+          and upserts and upserts[0]["pubkeys"] == [skey1]
+          and upserts[0]["quota_mb"] == 128
+          and C.get_signup_request("newbie") is None, f"{code} {obj} {upserts}")
+    check("signup: approve unknown request -> 404",
+          rt.admin_signup_decide("ghost", approve=True)[0] == 404)
+    C.create_signup_request({"name": "rejectme", "pubkey": skey2}, existing_users=existing)
+    code, obj = rt.admin_signup_decide("rejectme", approve=False)
+    check("signup: reject clears request without upsert",
+          code == 200 and obj["status"] == "rejected"
+          and C.get_signup_request("rejectme") is None and len(upserts) == 1)
+    # failed approval keeps the request pending for retry
+    C.create_signup_request({"name": "retryme", "pubkey": skey3}, existing_users=existing)
+    rt.admin_user_upsert = lambda payload: (409, {"ok": False, "error": "env user"})
+    code, _obj = rt.admin_signup_decide("retryme", approve=True)
+    check("signup: failed approve keeps request pending",
+          code == 409 and C.get_signup_request("retryme") is not None)
+    C.remove_signup_request("retryme")
+    # homepage + admin page expose the flow
+    home = gwweb.render_html(status)
+    for needle in ("Get an account", 'action="/signup"', "Tailscale direct",
+                   "ssh -p 2222", "cloudflared"):
+        check(f"home contains {needle!r}", needle in home)
+    # tsnet direct-connect address: fqdn.txt -> homepage command
+    tsdir = os.path.join(TMP, "tsnet-gw")
+    os.makedirs(tsdir, exist_ok=True)
+    with open(os.path.join(tsdir, "fqdn.txt"), "w", encoding="utf-8") as f:
+        f.write("ssh-commandor.tail1234.ts.net\n2222\n")
+    os.environ["TSNET_DIR"] = tsdir
+    check("tsnet_address reads fqdn.txt",
+          C.tsnet_address() == {"address": "ssh-commandor.tail1234.ts.net", "port": 2222},
+          str(C.tsnet_address()))
+    ts_status = json.loads(json.dumps(status))
+    ts_status["relay"] = {"tsnet": C.tsnet_address()}
+    check("home shows real tsnet node",
+          "ssh -p 2222 &lt;username&gt;@ssh-commandor.tail1234.ts.net" in gwweb.render_html(ts_status))
+    with open(os.path.join(tsdir, "fqdn.txt"), "w", encoding="utf-8") as f:
+        f.write("evil host; rm -rf\n")
+    check("tsnet_address rejects junk", C.tsnet_address() == {})
+    check("admin page has signup requests",
+          "Pending signup requests" in gwweb.render_admin(status)
+          and "/admin/signup-requests" in gwweb.render_admin(status))
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 
