@@ -58,20 +58,58 @@ fi
 chmod 600 "$ENV_FILE" || true
 echo "Synced $ENV_FILE from environment (values not logged)"
 
-# --- Seed config.yaml if absent ---------------------------------------------
-if [ ! -f "$DATA/config.yaml" ]; then
+# --- Seed / sync config.yaml model block ------------------------------------
+# Sync provider/default/base_url from env on EVERY boot (preserving the rest
+# of config.yaml), so switching Hermes brain DeepSeek<->Qwen is just an env
+# change in Render + redeploy, no disk wipe needed.
+# Default brain = own Qwen service (faster, non-reasoning) when a base URL
+# is wired; otherwise keep the OpenRouter default. Parent sets env:
+# HERMES_MODEL_BASE_URL=https://qwen-uncensored.onrender.com/v1
+# HERMES_MODEL=qwen-uncensored  (switch to deepseek-uncensored + its URL
+# for the reasoning model; config syncs on boot, no disk wipe.)
+if [ -n "${HERMES_MODEL_BASE_URL:-}" ]; then
+  MODEL="${HERMES_MODEL:-qwen-uncensored}"; PROVIDER="custom"
+else
   MODEL="${HERMES_MODEL:-anthropic/claude-sonnet-4}"
   PROVIDER="${HERMES_PROVIDER:-openrouter}"
-  [ -n "${HERMES_MODEL_BASE_URL:-}" ] && PROVIDER="custom"
-  {
-    printf 'model:\n'
-    printf '  provider: %s\n' "$PROVIDER"
-    printf '  default: "%s"\n' "$MODEL"
-    [ -n "${HERMES_MODEL_BASE_URL:-}" ] && \
-      printf '  base_url: "%s"\n' "$HERMES_MODEL_BASE_URL"
-  } > "$DATA/config.yaml"
-  echo "Seeded $DATA/config.yaml (provider=$PROVIDER model=$MODEL)"
 fi
+DATA="$DATA" MODEL="$MODEL" PROVIDER="$PROVIDER" \
+BASE_URL="${HERMES_MODEL_BASE_URL:-}" python3 - <<'PYEOF'
+import os, pathlib, re
+data = pathlib.Path(os.environ["DATA"]); cfg = data / "config.yaml"
+model, provider, base = os.environ["MODEL"], os.environ["PROVIDER"], os.environ["BASE_URL"]
+lines = cfg.read_text().splitlines() if cfg.exists() else []
+out, in_model, seen = [], False, set()
+for line in lines:
+    if re.match(r"^model:\s*$", line):
+        in_model = True; out.append(line); continue
+    if in_model and re.match(r"^\S", line):
+        in_model = False
+    if in_model:
+        m = re.match(r"^(\s+)(provider|default|base_url):", line)
+        if m:
+            key = m.group(2); seen.add(key)
+            val = {"provider": provider, "default": f'"{model}"',
+                   "base_url": f'"{base}"'}[key]
+            if key == "base_url" and not base:
+                continue
+            out.append(f"{m.group(1)}{key}: {val}"); continue
+    out.append(line)
+if not any(re.match(r"^model:\s*$", l) for l in out):
+    out += ["model:", f"  provider: {provider}", f'  default: "{model}"']
+    seen = {"provider", "default"}
+    if base: out.append(f'  base_url: "{base}"')
+else:
+    # insert missing keys right after the model: line
+    idx = next(i for i, l in enumerate(out) if re.match(r"^model:\s*$", l))
+    add = []
+    if "provider" not in seen: add.append(f"  provider: {provider}")
+    if "default" not in seen: add.append(f'  default: "{model}"')
+    if base and "base_url" not in seen: add.append(f'  base_url: "{base}"')
+    out[idx+1:idx+1] = add
+cfg.write_text("\n".join(out) + "\n")
+print(f"Synced config.yaml model block (provider={provider} model={model})")
+PYEOF
 chmod 644 "$DATA/config.yaml" || true
 
 # --- Ownership: self-heal + hand /opt/data to the hermes user ---------------

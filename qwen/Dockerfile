@@ -1,12 +1,12 @@
 FROM ghcr.io/ggml-org/llama.cpp:server
 USER root
 RUN (apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*) || true
-ENV MODEL_REPO=mradermacher/Qwen3-32B-abliterated-GGUF \
-    MODEL_FILE=Qwen3-32B-abliterated.Q6_K.gguf \
-    MODEL_SIZE_BYTES=26883306848 \
+ENV MODEL_REPO=mradermacher/Qwen3-14B-abliterated-GGUF \
+    MODEL_FILE=Qwen3-14B-abliterated.Q4_K_M.gguf \
+    MODEL_SIZE_BYTES=9001753408 \
     MODEL_ALIAS=qwen-uncensored \
     MODEL_DIR=/data/models \
-    CTX_SIZE=32768 THREADS=12
+    CTX_SIZE=8192 THREADS=12 PARALLEL=1 BATCH_SIZE=2048 UBATCH_SIZE=1024
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh && mkdir -p /data/models
 EXPOSE 10000

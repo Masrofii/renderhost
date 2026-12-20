@@ -34,3 +34,9 @@ disk already has a `config.yaml` from an earlier provider, update its `model:` b
 
 ⚠️ Cost: plan 12c-96g ≈ $1,500/mo + 10GB disk. Dashboard is a public URL — protect
 with `API_SERVER_KEY` / Telegram allowed-users.
+
+## Fast own-model brain
+Set in Render env: HERMES_MODEL_BASE_URL=https://qwen-uncensored.onrender.com/v1,
+HERMES_MODEL=qwen-uncensored, OPENAI_API_KEY=<model MODEL_API_KEY>.
+Config model block syncs from env every boot (rest of config.yaml preserved),
+so switching to deepseek-uncensored + its URL needs only env change + redeploy.

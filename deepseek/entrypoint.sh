@@ -27,8 +27,17 @@ echo "Model ready: $MODEL_PATH ($ACTUAL bytes), alias $MODEL_ALIAS, port $PORT"
 BIN="$(command -v llama-server || true)"
 [ -z "$BIN" ] && [ -x /app/llama-server ] && BIN=/app/llama-server
 [ -z "$BIN" ] && BIN=/llama-server
+# Max-speed CPU tuning: 14B Q4_K_M, small ctx, single slot, big prompt batches,
+# flash-attn + q8_0 KV cache + mlock when the llama.cpp build supports them.
+HELP="$("$BIN" --help 2>&1 || true)"
+has() { printf '%s' "$HELP" | grep -q -- "$1"; }
 set -- "$BIN" --host 0.0.0.0 --port "$PORT" -m "$MODEL_PATH" \
-  -c "${CTX_SIZE:-32768}" -t "${THREADS:-12}" --alias "$MODEL_ALIAS" \
-  --parallel "${PARALLEL:-2}" --cont-batching
+  -c "${CTX_SIZE:-8192}" -t "${THREADS:-12}" --alias "$MODEL_ALIAS" \
+  --parallel "${PARALLEL:-1}" --cont-batching \
+  -b "${BATCH_SIZE:-2048}" -ub "${UBATCH_SIZE:-1024}"
+if has '--flash-attn'; then set -- "$@" --flash-attn on; fi
+if has '--cache-type-k'; then set -- "$@" -ctk q8_0 -ctv q8_0; fi
+if has '--mlock'; then set -- "$@" --mlock; fi
+echo "llama-server args: $*"
 [ -n "${MODEL_API_KEY:-}" ] && set -- "$@" --api-key "$MODEL_API_KEY"
 exec "$@"
