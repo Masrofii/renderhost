@@ -1,10 +1,36 @@
 # Hermes Agent (Render)
 Image `nousresearch/hermes-agent:stable`, gateway mode, dashboard (9119) + API server (8642)
 behind a $PORT proxy (`/health` shim, `/api/*`+`/v1/*` -> 8642, else dashboard).
-Disk `/opt/data`: config.yaml, .env, memory, skills, sessions (seeded from env on first boot only).
-Env (Render only, never chat): `OPENROUTER_API_KEY` (or `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`),
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USERS` (your Telegram user ID), `API_SERVER_KEY` (min 8 chars),
-optional `HERMES_MODEL`, `HERMES_PROVIDER`, `HERMES_MODEL_BASE_URL` (e.g. https://<deepseek>.onrender.com/v1
-to use own DeepSeek/Qwen service; then set `OPENAI_API_KEY` = that service's MODEL_API_KEY and
-`HERMES_MODEL=deepseek-uncensored`).
-⚠️ Cost: plan 12c-96g ≈ $1,500/mo + 10GB disk. Dashboard is public URL — protect with API_SERVER_KEY/allowed users.
+Disk `/opt/data`: config.yaml, .env, memory, skills, sessions.
+
+## Permissions (fixed crash loop)
+The container starts as root but Hermes runs as the non-root `hermes` user, so a
+root-owned mode-600 `/opt/data/.env` caused `PermissionError: '/opt/data/.env'` and a
+restart loop. `entrypoint.sh` now: resolves the hermes uid/gid (`id -u hermes`, else
+`HERMES_UID`/`HERMES_GID`, else 1000), seeds/syncs `.env` (600) + `config.yaml` (644),
+chowns `/opt/data` (700) and any root-owned leftovers from earlier boots to that uid/gid
+every start (self-healing, no disk wipe needed), then drops privileges
+(runuser/setpriv/gosu/su) before starting the gateway and proxy.
+
+## Env (Render only, never chat)
+`OPENROUTER_API_KEY` (or `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`),
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USERS` (your Telegram user ID),
+`API_SERVER_KEY` (min 8 chars). Known keys are synced from Render env into
+`/opt/data/.env` on **every** boot, so adding/changing them in Render takes effect on
+the next restart/deploy — no need to delete the disk.
+
+⚠️ If a Telegram bot token (or any key) is ever pasted in chat, logs, or a screenshot,
+treat it as leaked: rotate it first (Telegram: @BotFather → `/revoke`, then issue a new
+token), and put only the new value in Render env. Never paste the replacement in chat.
+
+## Use own DeepSeek / Qwen models as the brain
+Set in Render env on this service:
+- `HERMES_MODEL_BASE_URL=https://<deepseek-or-qwen-service>.onrender.com/v1`
+- `HERMES_MODEL=deepseek-uncensored` (or `qwen-uncensored`)
+- `OPENAI_API_KEY=` that model service's `MODEL_API_KEY`
+`config.yaml` is seeded with provider `custom` + that `base_url` on first boot; if the
+disk already has a `config.yaml` from an earlier provider, update its `model:` block
+(provider/default/base_url) or delete just that file and restart to re-seed.
+
+⚠️ Cost: plan 12c-96g ≈ $1,500/mo + 10GB disk. Dashboard is a public URL — protect
+with `API_SERVER_KEY` / Telegram allowed-users.
