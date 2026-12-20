@@ -258,12 +258,24 @@ def build_create_payload(order: dict, owner_usernames: str = "",
     gateway_users = {ssh_user: {"pubkeys": list(order.get("pubkeys") or []),
                                 "quota_mb": quota_mb,
                                 "password_login": bool(order.get("password_hash"))}}
+    # Allocated specs for the child: neofetch/Monitor must show the plan
+    # sold, not the shared physical host under the container. Plain spec
+    # values only, never secrets. Owner-assign uses this same payload.
+    spec = catalog().get(order.get("plan"), {})
+    cpu_match = re.match(r"\s*([0-9]+(?:\.[0-9]+)?)", str(spec.get("cpu") or ""))
+    cpu_cores = cpu_match.group(1) if cpu_match else ""
+    name = service_name(order.get("user") or ssh_user, order["id"])
     env = [
         {"key": "GATEWAY_USERS", "value": json.dumps(gateway_users)},
         {"key": "PANEL_REGISTRATION", "value": "off"},
         {"key": "PINGGY_ENABLED", "value": "1"},
         {"key": "VPS_SINGLE_USER", "value": ssh_user},
         {"key": "PANEL_NAME", "value": panel_name or "SSH Gateway Panel"},
+        {"key": "VPS_NAME", "value": name},
+        {"key": "VPS_PLAN_NAME", "value": str(spec.get("label") or order.get("plan") or "")},
+        {"key": "VPS_CPU_CORES", "value": cpu_cores},
+        {"key": "VPS_RAM_MB", "value": str(int(spec.get("ram_mb") or 0))},
+        {"key": "VPS_DISK_GB", "value": str(int(order["disk_gb"]))},
     ]
     if order.get("password_hash"):
         env.append({"key": "GATEWAY_PASSWORD_HASHES_JSON",
@@ -274,7 +286,7 @@ def build_create_payload(order: dict, owner_usernames: str = "",
         env.append({"key": "PANEL_OWNER_USERNAMES", "value": owner_usernames})
     return {
         "type": "web_service",
-        "name": service_name(order.get("user") or ssh_user, order["id"]),
+        "name": name,
         "ownerId": cfg["owner_id"],
         "repo": cfg["repo"],
         "branch": cfg["branch"],

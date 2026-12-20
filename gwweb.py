@@ -98,8 +98,10 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
     out.append("")
     out.append(paint("1;34", "  [ RESOURCES ]"))
     out.append(f"  Host           : {res.get('hostname', '?')}  ·  kernel {res.get('kernel', '?')}  ·  up {C.format_duration(res.get('uptime_seconds', 0))}")
-    out.append(f"  CPU            : {res.get('cpu_count', '?')} vCPU  ·  load {load[0]} {load[1]} {load[2]}")
-    out.append(f"  Memory         : {C.format_bytes(mem.get('used_bytes', 0))} / {C.format_bytes(mem.get('total_bytes', 0))} ({mem.get('percent', 0)}%)")
+    _specs = res.get("plan_name") or res.get("specs_label") or "allocated"
+    out.append(f"  Plan           : {_specs}")
+    out.append(f"  CPU            : {res.get('cpu_count', '?')} vCPU ({'host shared' if res.get('cpu_source') == 'host' else 'allocated'})  ·  load {load[0]} {load[1]} {load[2]}")
+    out.append(f"  Memory         : {C.format_bytes(mem.get('used_bytes', 0))} / {C.format_bytes(mem.get('total_bytes', 0))} ({mem.get('percent', 0)}%){' (host shared)' if mem.get('source') == 'host' else ''}")
     out.append(f"  Disk ({disk.get('mount', C.data_dir())})   : {C.format_bytes(disk.get('used_bytes', 0))} / {C.format_bytes(disk.get('total_bytes', 0))} ({disk.get('percent', 0)}%)")
     if user_entry:
         out.append(f"  Your folder    : {user_entry.get('home')}  ·  {C.format_bytes(user_entry.get('used_bytes', 0))} / {user_entry.get('quota_mb')} MB ({user_entry.get('percent', 0)}%)")
@@ -308,7 +310,7 @@ def render_html(status: dict) -> str:
     <div class="card">
       <h2>Resources <span class="ar">· الموارد</span></h2>
       <div class="stats">
-        <div class="stat"><div class="k">CPU</div><div class="v">{_esc(res.get('cpu_count', '?'))} vCPU</div><div class="s">load {load[0]} · {load[1]} · {load[2]}</div></div>
+        <div class="stat"><div class="k">CPU</div><div class="v">{_esc(res.get('cpu_count', '?'))} vCPU</div><div class="s">{_esc(res.get('plan_name') or res.get('specs_label') or 'allocated')} · load {load[0]} · {load[1]} · {load[2]}</div></div>
         <div class="stat"><div class="k">Uptime</div><div class="v">{_esc(C.format_duration(res.get('uptime_seconds', 0)))}</div><div class="s">{_esc(res.get('kernel', '?'))}</div></div>
         <div class="stat full"><div class="row"><span class="k">Memory</span><span class="mono" style="font-size:12px">{_esc(mem.get('used_mb', 0))} / {_esc(mem.get('total_mb', 0))} MB · {_esc(mem.get('percent', 0))}%</span></div>{_meter(mem.get('percent', 0))}</div>
         <div class="stat full"><div class="row"><span class="k">Disk {_esc(disk.get('mount', '/data'))}</span><span class="mono" style="font-size:12px">{_esc(disk.get('used_gb', 0))} / {_esc(disk.get('total_gb', 0))} GB · {_esc(disk.get('percent', 0))}%</span></div>{_meter(disk.get('percent', 0))}</div>
@@ -429,7 +431,7 @@ function renderStatus(s){
   $("compBody").innerHTML=body;
   var mem=res.memory||{},disk=res.disk||{};
   $("resBody").innerHTML=
-    "<div class='stat'><div class='k'>CPU</div><div class='v'>"+esc(res.cpu_count||"?")+" vCPU</div><div class='s'>load "+((res.load||[]).join(" · "))+"</div></div>"+
+    "<div class='stat'><div class='k'>CPU</div><div class='v'>"+esc(res.cpu_count||"?")+" vCPU</div><div class='s'>"+esc(res.plan_name||res.specs_label||"allocated")+" · load "+((res.load||[]).join(" · "))+"</div></div>"+
     "<div class='stat'><div class='k'>Uptime</div><div class='v'>"+fmtDur(res.uptime_seconds)+"</div><div class='s'>"+esc(res.kernel||"")+"</div></div>"+
     "<div class='stat full'><div class='row'><span class='k'>Memory</span><span class='mono' style='font-size:12px'>"+fmtBytes(mem.used_bytes)+" / "+fmtBytes(mem.total_bytes)+" · "+(mem.percent||0)+"%</span></div>"+meterPct(mem.percent||0)+"</div>"+
     "<div class='stat full'><div class='row'><span class='k'>Disk "+esc(disk.mount||"/data")+"</span><span class='mono' style='font-size:12px'>"+fmtBytes(disk.used_bytes)+" / "+fmtBytes(disk.total_bytes)+" · "+(disk.percent||0)+"%</span></div>"+meterPct(disk.percent||0)+"</div>";

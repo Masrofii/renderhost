@@ -2256,13 +2256,18 @@ function loadMonitor(){
     if(x.s===401){location.href="/login";return;}
     if(!x.j.ok)return;
     var d=x.j;
-    $("monSystem").innerHTML=esc(d.system.os)+"<div class='statsub'>"+esc(d.system.hostname)+" · "+esc(d.system.kernel)+"</div>";
-    $("monCpuCard").innerHTML=esc(d.cpu.model)+"<div class='statsub'>"+esc(d.cpu.cores)+" cores · "+esc(d.cpu.percent)+"%</div>";
-    $("monMem").textContent=fmtGB(d.memory.used_bytes)+" / "+fmtGB(d.memory.total_bytes)+" ("+d.memory.percent+"%)";
+    var alloc=d.allocated||{},specsLbl=d.shared_host?"host shared":"allocated";
+    $("monSystem").innerHTML=esc(d.system.os)+"<div class='statsub'>"+esc(d.system.hostname)+" · "+esc(d.system.kernel)+
+      (d.plan_name?"<br>Plan: "+esc(d.plan_name):"")+" · "+esc(specsLbl)+"</div>";
+    $("monCpuCard").innerHTML=esc(d.cpu.model)+"<div class='statsub'>"+esc(d.cpu.cores)+
+      (d.cpu.source==="host"?" cores (host shared)":" allocated cores")+" · "+esc(d.cpu.percent)+"%</div>";
+    $("monMem").textContent=fmtGB(d.memory.used_bytes)+" / "+fmtGB(d.memory.total_bytes)+" ("+d.memory.percent+"%)"+
+      (d.memory.source==="host"?" host shared":"");
     $("monMemBar").style.width=Math.min(100,d.memory.percent)+"%";
     $("monDisk").innerHTML=fmtGB(d.disk.used_bytes)+" / "+fmtGB(d.disk.total_bytes)+
-      "<div class='statsub'>"+esc(d.disk.mount)+" · "+esc(d.disk.percent)+"%</div>";
-    $("monUptime").innerHTML=esc(d.uptime)+"<div class='statsub'>load "+esc((d.cpu.load||[]).join(" · "))+"</div>";
+      "<div class='statsub'>"+esc(d.disk.mount)+" · "+esc(d.disk.percent)+"%"+
+      (d.disk.source==="env"?" · allocated":"")+"</div>";
+    $("monUptime").innerHTML=esc(d.uptime)+"<div class='statsub'>host load "+esc((d.cpu.load||[]).join(" · "))+"</div>";
     $("monCpuBig").textContent=d.cpu.percent+"%";
     $("monMemBig").textContent=fmtGB(d.memory.used_bytes)+" / "+fmtGB(d.memory.total_bytes);
     $("monNetBig").textContent="down "+d.network.down_kbps+" KB/s  up "+d.network.up_kbps+" KB/s";

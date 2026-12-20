@@ -184,6 +184,7 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `VPS_CATALOG_JSON` | no | Override sell prices/labels, e.g. `{"starter":{"price_usd":8}}` |
 | `GATEWAY_PASSWORD_HASHES_JSON` | child only | Seed SSH password hashes `{"user":"$6$…"}` set by the main panel on dedicated-VPS children; materialized into `password_hashes.json` (0600) on first boot, then the file wins |
 | `VPS_SINGLE_USER` | child only | The one SSH customer on a dedicated-VPS child instance (informational) |
+| `VPS_NAME` / `VPS_PLAN_NAME` / `VPS_CPU_CORES` / `VPS_RAM_MB` / `VPS_DISK_GB` | child only, set at provisioning | Allocated plan specs: neofetch/Monitor/MOTD show these (or finite cgroup limits, which win), never the shared host under the container; no plan env + no cgroup limit = host values labelled `host shared` |
 | `TS_AUTH_KEY` | optional | Tailscale auth key for tailscaled (Funnel :443 + tailnet serve :2222). Preferred name; set this one on Render. Use a reusable key |
 | `TAILSCALE_AUTHKEY` | optional | Legacy alias for the same key — either name works, `TS_AUTH_KEY` wins if both set |
 | `TAILSCALE_HOSTNAME` | no | Node hostname (default `ssh-commandor`) |
@@ -202,8 +203,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 - `gwweb.py` — SSH MOTD renderer, landing/status page, hosted admin manager page
 - `gwpanel.py` — sellable panel: accounts/sessions, plans, bot process manager + watchdog, file manager, SSH-VPS provisioning, dedicated-VPS orders, landing/dashboard rendering
 - `gwui.py` — shared COMMANDOR VPS STUDIO design system (tokens, cards/buttons/inputs/pills/tables, top nav, footer, favicon, session-aware nav + live Online pill) reused by landing, login, register, panel and admin
-- `gwmonitor.py` — VPS STUDIO Monitor backend (/proc CPU/memory/disk/network/processes, masked cmdlines, kill safety gate)
-- `gw-neofetch` — beast neofetch (instant stdlib: real RAM/CPU/disk bars, relay endpoint, quota; `neofetch` alias points here)
+- `gwmonitor.py` — VPS STUDIO Monitor backend (allocated CPU/memory/disk via `gwcommon.allocated_specs`, network/processes, masked cmdlines, kill safety gate)
+- `gw-neofetch` — beast neofetch (instant stdlib: allocated plan RAM/CPU/disk bars, relay endpoint, quota; `neofetch` alias points here)
 - `gwrender.py` — dedicated-VPS catalog + Render API client (injectable transport), child create-payload builder, child status/Termius endpoint parsing
 
 ## Panel routes

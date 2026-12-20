@@ -1560,6 +1560,147 @@ def main() -> int:
     check("unified: dockerfile ships gwui",
           "gwui.py" in _df)
 
+    # ---- allocated specs: plan/cgroup, never the shared host ----
+    check("allocated: cpu.max / cpuset / memory.max parsing + unlimited",
+          C.parse_cpu_max("50000 100000") == 0.5
+          and C.parse_cpu_max("1200000 100000") == 12
+          and C.parse_cpu_max("max 100000") is None
+          and C.parse_cpu_max("") is None
+          and C.parse_cpuset("0-3,8,10-11") == 7
+          and C.parse_cpuset("") is None
+          and C.parse_memory_limit(str(96 * 1024 ** 3)) == 96 * 1024 ** 3
+          and C.parse_memory_limit("max") is None
+          and C.parse_memory_limit("9223372036854771712") is None
+          and C.parse_memory_limit("-1") is None)
+    _cg = tempfile.mkdtemp(prefix="sshgw-cgroup-")
+    def _cgwrite(rel, text):
+        path = os.path.join(_cg, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+    _host = {"host_cores": 32, "host_mem_total": 123 * 1024 ** 3,
+             "host_mem_used": 25 * 1024 ** 3,
+             "disk_total": 491 * 1024 ** 3, "disk_used": 140 * 1024,
+             "hostname": "srv-dcjhr4s0916s73ast45g-78fbc8c769-5wmjw"}
+    _plan_env = {"VPS_PLAN_NAME": "COLOSSUS MAX", "VPS_CPU_CORES": "12",
+                 "VPS_RAM_MB": "98304", "VPS_DISK_GB": "500",
+                 "VPS_NAME": "vps-owner-abc123"}
+    _cgwrite("cpu.max", "max 100000")
+    _cgwrite("memory.max", "max")
+    _cgwrite("memory.current", str(2 * 1024 ** 3))
+    _a = C.allocated_specs(env=_plan_env, cgroup_root=_cg, **_host)
+    check("allocated: env plan wins over shared host (12/96GB/500GB)",
+          _a["cpu_cores"] == 12 and _a["cpu_source"] == "env"
+          and _a["ram_total_bytes"] == 96 * 1024 ** 3
+          and _a["ram_used_bytes"] == 2 * 1024 ** 3
+          and _a["disk_total_bytes"] == 500 * 1024 ** 3
+          and _a["plan_name"] == "COLOSSUS MAX"
+          and _a["display_host"] == "vps-owner-abc123"
+          and _a["shared_host"] is False and _a["label"] == "allocated",
+          str(_a))
+    _cgwrite("cpu.max", "200000 100000")
+    _cgwrite("cpuset.cpus.effective", "0-7")
+    _cgwrite("memory.max", str(4 * 1024 ** 3))
+    _cgwrite("memory.current", str(1 * 1024 ** 3))
+    _a = C.allocated_specs(env=_plan_env, cgroup_root=_cg, **_host)
+    check("allocated: finite cgroup limit wins over env",
+          _a["cpu_cores"] == 2 and _a["cpu_source"] == "cgroup"
+          and _a["ram_total_bytes"] == 4 * 1024 ** 3
+          and _a["ram_used_bytes"] == 1 * 1024 ** 3
+          and _a["ram_percent"] == 25.0, str(_a))
+    _cg2 = tempfile.mkdtemp(prefix="sshgw-cgroup-v1-")
+    for _rel, _txt in (("cpu/cpu.cfs_quota_us", "50000"),
+                       ("cpu/cpu.cfs_period_us", "100000"),
+                       ("memory/memory.limit_in_bytes", str(512 * 1024 ** 2)),
+                       ("memory/memory.usage_in_bytes", str(128 * 1024 ** 2))):
+        _path = os.path.join(_cg2, _rel)
+        os.makedirs(os.path.dirname(_path), exist_ok=True)
+        with open(_path, "w") as fh:
+            fh.write(_txt)
+    _a = C.allocated_specs(env={}, cgroup_root=_cg2, **_host)
+    check("allocated: cgroup v1 quota/memory fallbacks",
+          _a["cpu_cores"] == 0.5 and _a["ram_total_bytes"] == 512 * 1024 ** 2
+          and _a["ram_used_bytes"] == 128 * 1024 ** 2, str(_a))
+    _empty_cg = tempfile.mkdtemp(prefix="sshgw-cgroup-empty-")
+    _a = C.allocated_specs(env={}, cgroup_root=_empty_cg, **_host)
+    check("allocated: no limit/env -> host, honestly labelled shared",
+          _a["cpu_cores"] == 32 and _a["cpu_source"] == "host"
+          and _a["ram_total_bytes"] == 123 * 1024 ** 3
+          and _a["shared_host"] is True and _a["label"] == "host shared"
+          and _a["display_host"].startswith("srv-"), str(_a))
+    _creates = [c for c in fake.calls if c["method"] == "POST"
+                and c["url"].endswith("/v1/services")]
+    _envs = [{e["key"]: e["value"] for e in c["payload"].get("envVars", [])}
+             for c in _creates]
+    check("allocated: provisioning env VPS_* on buy + owner-assign payloads",
+          _envs[0].get("VPS_PLAN_NAME") == "Starter"
+          and _envs[0].get("VPS_CPU_CORES") == "0.5"
+          and _envs[0].get("VPS_RAM_MB") == "512"
+          and _envs[0].get("VPS_DISK_GB") == "10"
+          and _envs[0].get("VPS_NAME", "").startswith("vps-buyer1-")
+          and any(e.get("VPS_PLAN_NAME") == "Pro"
+                  and e.get("VPS_CPU_CORES") == "2"
+                  and e.get("VPS_RAM_MB") == "4096" for e in _envs[1:])
+          and all("RENDER_API_KEY" not in e for e in _envs),
+          str(_envs)[:400])
+    _payload = R.build_create_payload(
+        {"id": "abc123def456", "user": "owner", "ssh_username": "owner",
+         "plan": "12c-96g", "disk_gb": 500, "pubkeys": [],
+         "password_hash": ""})
+    _penv = {e["key"]: e["value"] for e in _payload["envVars"]}
+    check("allocated: COLOSSUS MAX payload env 12 CPU / 98304MB / 500GB",
+          _penv.get("VPS_PLAN_NAME") == "COLOSSUS MAX"
+          and _penv.get("VPS_CPU_CORES") == "12"
+          and _penv.get("VPS_RAM_MB") == "98304"
+          and _penv.get("VPS_DISK_GB") == "500"
+          and _payload["name"] == _penv.get("VPS_NAME"), str(_penv))
+    _saved_env = {k: os.environ.get(k) for k in
+                  list(_plan_env) + ["GW_CGROUP_ROOT", "USER"]}
+    try:
+        os.environ.update(_plan_env)
+        os.environ["GW_CGROUP_ROOT"] = _empty_cg
+        _msnap2 = MON.monitor_snapshot()
+        check("allocated: monitor totals are the plan, with plan fields",
+              _msnap2["cpu"]["cores"] == 12
+              and _msnap2["memory"]["total_bytes"] == 96 * 1024 ** 3
+              and _msnap2["disk"]["total_bytes"] == 500 * 1024 ** 3
+              and _msnap2["plan_name"] == "COLOSSUS MAX"
+              and _msnap2["allocated"]["label"] == "allocated"
+              and _msnap2["system"]["hostname"] == "vps-owner-abc123"
+              and 0 <= _msnap2["cpu"]["percent"] <= 100
+              and 0 <= _msnap2["memory"]["percent"] <= 100,
+              str({k: _msnap2[k] for k in ("cpu", "memory", "disk")})[:400])
+        _neo_env = dict(os.environ, USER="owner")
+        _neo2 = _sp.run(["python3", "gw-neofetch"], capture_output=True,
+                        text=True, timeout=10, env=_neo_env,
+                        cwd=os.path.dirname(os.path.abspath(__file__)))
+        check("allocated: neofetch shows plan, not shared host",
+              _neo2.returncode == 0
+              and "owner@vps-owner-abc123" in _neo2.stdout
+              and "Plan:" in _neo2.stdout and "COLOSSUS MAX" in _neo2.stdout
+              and "12 allocated cores" in _neo2.stdout
+              and "96.0 GB" in _neo2.stdout
+              and "500.0 GB" in _neo2.stdout
+              and "host shared" not in _neo2.stdout, _neo2.stdout[:500])
+        for _k in _plan_env:
+            os.environ.pop(_k, None)
+        _neo3 = _sp.run(["python3", "gw-neofetch"], capture_output=True,
+                        text=True, timeout=10,
+                        env=dict(os.environ, USER="owner"),
+                        cwd=os.path.dirname(os.path.abspath(__file__)))
+        check("allocated: neofetch no plan -> host labelled shared",
+              _neo3.returncode == 0 and "host shared" in _neo3.stdout
+              and "Plan:" not in _neo3.stdout, _neo3.stdout[:500])
+    finally:
+        for _k, _v in _saved_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+    shutil.rmtree(_cg, ignore_errors=True)
+    shutil.rmtree(_cg2, ignore_errors=True)
+    shutil.rmtree(_empty_cg, ignore_errors=True)
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

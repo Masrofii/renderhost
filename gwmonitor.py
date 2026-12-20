@@ -19,7 +19,7 @@ import time
 import gwcommon as C
 
 _LOCK = threading.Lock()
-_CACHE: dict = {"cpu": None, "net": None, "proc": {}, "ts": 0.0}
+_CACHE: dict = {"cpu": None, "net": None, "proc": {}, "ts": 0.0, "cgcpu": None}
 _SECRET_RE = re.compile(
     r"(?i)(token|api[_-]?key|secret|password|passwd|authkey|bearer|cookie)"
     r"(\s*[:=]\s*|\s+)\S+")
@@ -93,7 +93,8 @@ def list_processes(limit: int = 60) -> list[dict]:
     now = time.time()
     page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
     hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
-    mem_total = C._meminfo().get("MemTotal", 0) or 1
+    # Mem% against allocated RAM, not the shared host's total.
+    mem_total = C.allocated_specs()["ram_total_bytes"] or 1
     with _LOCK:
         prev = dict(_CACHE["proc"]); prev_ts = _CACHE["ts"]
     dt = max(now - prev_ts, 0.001) if prev_ts else 0.0
@@ -134,20 +135,33 @@ def monitor_snapshot() -> dict:
     now = time.time()
     total, idle = _cpu_times()
     rx, tx = _net_totals()
+    cg_usage = C.cgroup_cpu_usage_usec()
     with _LOCK:
         prev_cpu, prev_net = _CACHE["cpu"], _CACHE["net"]
+        prev_cg = _CACHE.get("cgcpu")
         _CACHE["cpu"] = (total, idle, now)
         _CACHE["net"] = (rx, tx, now)
+        _CACHE["cgcpu"] = (cg_usage, now) if cg_usage is not None else None
+    res = C.collect_resources()
+    alloc = res["allocated"]
+    alloc_cores = float(alloc["cpu_cores"]) or 1.0
     cpu_pct = 0.0
-    if prev_cpu and total > prev_cpu[0]:
+    if (cg_usage is not None and prev_cg and prev_cg[0] is not None
+            and cg_usage >= prev_cg[0] and now > prev_cg[1]):
+        # Container CPU time / elapsed / allocated cores = % of the plan.
+        cpu_pct = (cg_usage - prev_cg[0]) / 1e6 / (now - prev_cg[1]) \
+            / alloc_cores * 100.0
+    elif prev_cpu and total > prev_cpu[0]:
+        # Host-wide /proc/stat scaled to allocated cores.
         dt_total = total - prev_cpu[0]
-        cpu_pct = max(0.0, min(100.0, (1 - (idle - prev_cpu[1]) / dt_total) * 100))
+        host_pct = max(0.0, (1 - (idle - prev_cpu[1]) / dt_total) * 100)
+        cpu_pct = host_pct * float(alloc["host_cores"]) / alloc_cores
+    cpu_pct = max(0.0, min(100.0, cpu_pct))
     down = up = 0.0
     if prev_net and now > prev_net[2]:
         dt = now - prev_net[2]
         down = max(0.0, (rx - prev_net[0]) / dt / 1024.0)
         up = max(0.0, (tx - prev_net[1]) / dt / 1024.0)
-    res = C.collect_resources()
     os_name = "Debian GNU/Linux"
     for line in _read("/etc/os-release").splitlines():
         if line.startswith("PRETTY_NAME="):
@@ -156,9 +170,14 @@ def monitor_snapshot() -> dict:
     return {
         "ok": True, "ts": now, "online": True,
         "system": {"os": os_name, "kernel": platform.release(),
-                   "hostname": socket.gethostname(),
+                   "hostname": alloc["display_host"],
                    "arch": platform.machine()},
-        "cpu": {"model": res["cpu_model"], "cores": res["cpu_count"],
+        "plan_name": alloc["plan_name"],
+        "allocated": alloc,
+        "shared_host": alloc["shared_host"],
+        "specs_label": alloc["label"],
+        "cpu": {"model": res["cpu_model"], "cores": alloc["cpu_cores"],
+                "source": alloc["cpu_source"],
                 "percent": round(cpu_pct, 1), "load": load},
         "memory": res["memory"],
         "disk": res["disk"],

@@ -1078,12 +1078,273 @@ def format_duration(seconds) -> str:
     return f"{secs}s"
 
 
+# ---------------------------------------------------------------------------
+# Allocated specs: what THIS instance was sold, not the shared host under it.
+# /proc/meminfo + os.cpu_count() describe the whole physical host (e.g. a
+# 32-core / 123GB box under a 12 CPU / 96GB plan), so neofetch/Monitor/MOTD
+# must prefer, in order: (1) finite cgroup limits, (2) VPS_* plan env set at
+# provisioning (Render may not enforce cgroup == plan), (3) host values,
+# honestly labelled "host shared".
+_CGROUP_UNLIMITED = 1 << 60  # v1 sentinel is ~2^63; anything huge = no limit
+
+
+def _read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def parse_cpu_max(text: str) -> float | None:
+    """cgroup v2 cpu.max '<quota> <period>' -> cores; 'max ...' -> None."""
+    parts = str(text or "").split()
+    if not parts or parts[0].lower() == "max":
+        return None
+    try:
+        quota = float(parts[0])
+        period = float(parts[1]) if len(parts) > 1 else 100000.0
+    except ValueError:
+        return None
+    if quota <= 0 or period <= 0:
+        return None
+    return quota / period
+
+
+def parse_cpuset(text: str) -> int | None:
+    """cpuset.cpus[.effective] '0-3,8' -> 5; empty/invalid -> None."""
+    total = 0
+    for chunk in str(text or "").strip().split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            if "-" in chunk:
+                lo, hi = chunk.split("-", 1)
+                lo, hi = int(lo), int(hi)
+                if hi < lo:
+                    return None
+                total += hi - lo + 1
+            else:
+                int(chunk)
+                total += 1
+        except ValueError:
+            return None
+    return total or None
+
+
+def parse_memory_limit(text: str) -> int | None:
+    """memory.max / memory.limit_in_bytes -> bytes; max/huge -> None."""
+    raw = str(text or "").strip().split()
+    if not raw or raw[0].lower() == "max":
+        return None
+    try:
+        value = int(float(raw[0]))
+    except ValueError:
+        return None
+    if value <= 0 or value >= _CGROUP_UNLIMITED:
+        return None
+    return value
+
+
+def _cgroup_v2_dirs(root: str) -> list[str]:
+    """Leaf cgroup dir (from /proc/self/cgroup) up to root, deepest first."""
+    dirs = [root]
+    for line in _read_text("/proc/self/cgroup").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0" and parts[2].startswith("/"):
+            rel = parts[2].strip("/")
+            chain = []
+            while rel:
+                chain.append(os.path.join(root, rel))
+                rel = os.path.dirname(rel)
+            # Only trust the chain if it exists under this root (tests pass
+            # a tmp root where /proc/self/cgroup must not leak in).
+            dirs = [d for d in chain if os.path.isdir(d)] + [root]
+            break
+    seen, out = set(), []
+    for d in dirs:
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _cgroup_limits(root: str) -> dict:
+    """Finite cgroup cpu/memory limits + current usage (v2, then v1)."""
+    cpu_cores = None
+    mem_limit = mem_current = None
+    for d in _cgroup_v2_dirs(root):
+        quota = parse_cpu_max(_read_text(os.path.join(d, "cpu.max")))
+        cpuset = parse_cpuset(
+            _read_text(os.path.join(d, "cpuset.cpus.effective"))
+            or _read_text(os.path.join(d, "cpuset.cpus")))
+        cand = min([x for x in (quota, cpuset) if x], default=None)
+        if cand and (cpu_cores is None or cand < cpu_cores):
+            cpu_cores = cand
+        limit = parse_memory_limit(_read_text(os.path.join(d, "memory.max")))
+        if limit and (mem_limit is None or limit < mem_limit):
+            mem_limit = limit
+            cur = parse_memory_limit(
+                _read_text(os.path.join(d, "memory.current")))
+            mem_current = cur
+        elif mem_current is None:
+            # Usage is useful even when the limit is 'max' (env gives total).
+            mem_current = parse_memory_limit(
+                _read_text(os.path.join(d, "memory.current")))
+    if cpu_cores is None:  # cgroup v1: <root>/cpu, <root>/cpuset
+        for sub in ("cpu", "cpu,cpuacct"):
+            quota = parse_memory_limit(
+                _read_text(os.path.join(root, sub, "cpu.cfs_quota_us")))
+            period = parse_memory_limit(
+                _read_text(os.path.join(root, sub, "cpu.cfs_period_us")))
+            if quota and period:
+                cpu_cores = quota / period
+                break
+        cpuset = parse_cpuset(
+            _read_text(os.path.join(root, "cpuset", "cpuset.cpus")))
+        if cpuset:
+            cpu_cores = min(cpu_cores, cpuset) if cpu_cores else cpuset
+    if mem_limit is None:  # cgroup v1 memory controller
+        mem_limit = parse_memory_limit(_read_text(
+            os.path.join(root, "memory", "memory.limit_in_bytes")))
+        if mem_current is None:
+            mem_current = parse_memory_limit(_read_text(
+                os.path.join(root, "memory", "memory.usage_in_bytes")))
+    return {"cpu_cores": cpu_cores, "mem_limit": mem_limit,
+            "mem_current": mem_current}
+
+
+def cgroup_cpu_usage_usec(root: str | None = None) -> int | None:
+    """Container CPU time consumed (v2 cpu.stat / v1 cpuacct.usage)."""
+    root = root or os.environ.get("GW_CGROUP_ROOT") or "/sys/fs/cgroup"
+    for d in _cgroup_v2_dirs(root):
+        for line in _read_text(os.path.join(d, "cpu.stat")).splitlines():
+            if line.startswith("usage_usec"):
+                try:
+                    return int(line.split()[1])
+                except (ValueError, IndexError):
+                    pass
+    for sub in ("cpuacct", "cpu,cpuacct"):
+        raw = _read_text(os.path.join(root, sub, "cpuacct.usage"))
+        if raw.isdigit():
+            return int(raw) // 1000  # ns -> usec
+    return None
+
+
+def _env_float(env: dict, key: str, hi: float) -> float | None:
+    try:
+        value = float(str(env.get(key) or "").strip())
+    except ValueError:
+        return None
+    return value if 0 < value <= hi else None
+
+
+def _num(value: float):
+    return int(value) if float(value) == int(value) else round(float(value), 2)
+
+
+def allocated_specs(env: dict | None = None,
+                    cgroup_root: str | None = None,
+                    host_cores: float | None = None,
+                    host_mem_total: int | None = None,
+                    host_mem_used: int | None = None,
+                    disk_total: int | None = None,
+                    disk_used: int | None = None,
+                    hostname: str | None = None) -> dict:
+    """Allocated CPU/RAM/disk for this instance (see precedence above).
+
+    Every field carries its source ('cgroup' | 'env' | 'host' | 'statvfs')
+    so callers can label host fallbacks 'host shared' instead of passing
+    the shared box off as the customer's VPS."""
+    env = os.environ if env is None else env
+    if cgroup_root is None:
+        cgroup_root = str(env.get("GW_CGROUP_ROOT") or "/sys/fs/cgroup")
+    if host_cores is None:
+        host_cores = os.cpu_count() or 1
+    if host_mem_total is None or host_mem_used is None:
+        mem = _meminfo()
+        if host_mem_total is None:
+            host_mem_total = mem.get("MemTotal", 0)
+        if host_mem_used is None:
+            avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+            host_mem_used = max(0, host_mem_total - avail)
+    cg = _cgroup_limits(cgroup_root)
+
+    plan_name = str(env.get("VPS_PLAN_NAME") or "").strip()[:60]
+    env_cores = _env_float(env, "VPS_CPU_CORES", 1024)
+    env_ram_mb = _env_float(env, "VPS_RAM_MB", 16 * 1024 * 1024)
+    env_disk_gb = _env_float(env, "VPS_DISK_GB", 1024 * 1024)
+
+    if cg["cpu_cores"]:
+        cores, cpu_source = cg["cpu_cores"], "cgroup"
+    elif env_cores:
+        cores, cpu_source = env_cores, "env"
+    else:
+        cores, cpu_source = float(host_cores), "host"
+
+    if cg["mem_limit"]:
+        ram_total, ram_source = cg["mem_limit"], "cgroup"
+    elif env_ram_mb:
+        ram_total, ram_source = int(env_ram_mb * 1048576), "env"
+    else:
+        ram_total, ram_source = int(host_mem_total or 0), "host"
+    if cg["mem_current"] is not None:
+        ram_used = cg["mem_current"]
+    elif ram_source == "host":
+        ram_used = int(host_mem_used or 0)
+    else:
+        ram_used = min(int(host_mem_used or 0), ram_total)
+    ram_used = max(0, min(ram_used, ram_total)) if ram_total else 0
+
+    if env_disk_gb:
+        disk_total_alloc = int(env_disk_gb * 1073741824)
+        disk_source = "env"
+    else:
+        disk_total_alloc = int(disk_total or 0)
+        disk_source = "statvfs"
+    disk_used_alloc = max(0, int(disk_used or 0))
+    if disk_total_alloc:
+        disk_used_alloc = min(disk_used_alloc, disk_total_alloc)
+
+    raw_host = hostname if hostname is not None else socket.gethostname()
+    vps_name = str(env.get("VPS_NAME") or "").strip()[:63]
+    if vps_name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", vps_name):
+        display_host = vps_name
+    elif plan_name or env_cores or env_ram_mb:
+        slug = re.sub(r"[^a-z0-9]+", "-", plan_name.lower()).strip("-")
+        display_host = slug or "vps"
+    else:
+        display_host = str(raw_host or "").split(".")[0] or "host"
+
+    shared = cpu_source == "host" or ram_source == "host"
+    return {
+        "plan_name": plan_name or None,
+        "display_host": display_host,
+        "cpu_cores": _num(cores), "cpu_source": cpu_source,
+        "host_cores": _num(host_cores),
+        "ram_total_bytes": ram_total, "ram_used_bytes": ram_used,
+        "ram_source": ram_source,
+        "ram_percent": round(ram_used * 100.0 / ram_total, 1)
+                       if ram_total else 0.0,
+        "disk_total_bytes": disk_total_alloc,
+        "disk_used_bytes": disk_used_alloc,
+        "disk_source": disk_source,
+        "disk_percent": round(disk_used_alloc * 100.0 / disk_total_alloc, 1)
+                        if disk_total_alloc else 0.0,
+        "shared_host": shared,
+        "label": "host shared" if shared else "allocated",
+    }
+
+
 def collect_resources() -> dict:
+    """Resources of THIS instance: allocated specs, not the shared host."""
     mem = _meminfo()
-    mem_total = mem.get("MemTotal", 0)
-    mem_avail = mem.get("MemAvailable", mem.get("MemFree", 0) + mem.get("Cached", 0) + mem.get("Buffers", 0))
-    mem_used = max(0, mem_total - mem_avail)
-    mem_pct = round(mem_used * 100.0 / mem_total, 1) if mem_total else 0.0
+    host_total = mem.get("MemTotal", 0)
+    host_avail = mem.get("MemAvailable",
+                          mem.get("MemFree", 0) + mem.get("Cached", 0)
+                          + mem.get("Buffers", 0))
+    host_used = max(0, host_total - host_avail)
     load = [0.0, 0.0, 0.0]
     try:
         load = [round(x, 2) for x in os.getloadavg()]
@@ -1100,22 +1361,35 @@ def collect_resources() -> dict:
             disk_total, disk_used = du.total, du.used
         except OSError:
             pass
-    disk_pct = round(disk_used * 100.0 / disk_total, 1) if disk_total else 0.0
+    alloc = allocated_specs(host_mem_total=host_total,
+                            host_mem_used=host_used,
+                            disk_total=disk_total, disk_used=disk_used)
+    mem_total = alloc["ram_total_bytes"]
+    mem_used = alloc["ram_used_bytes"]
+    mem_avail = max(0, mem_total - mem_used)
+    disk_total = alloc["disk_total_bytes"]
+    disk_used = alloc["disk_used_bytes"]
     return {
-        "hostname": socket.gethostname(),
+        "hostname": alloc["display_host"],
         "kernel": platform.release(),
         "python": platform.python_version(),
-        "cpu_count": os.cpu_count() or 1,
+        "cpu_count": alloc["cpu_cores"],
         "cpu_model": _cpu_model(),
+        "cpu_source": alloc["cpu_source"],
+        "plan_name": alloc["plan_name"],
+        "shared_host": alloc["shared_host"],
+        "specs_label": alloc["label"],
+        "allocated": alloc,
         "load": load,
         "memory": {
             "total_bytes": mem_total,
             "used_bytes": mem_used,
-            "available_bytes": max(0, mem_avail),
+            "available_bytes": mem_avail,
             "total_mb": round(mem_total / 1048576.0, 0),
             "used_mb": round(mem_used / 1048576.0, 0),
-            "available_mb": round(max(0, mem_avail) / 1048576.0, 0),
-            "percent": mem_pct,
+            "available_mb": round(mem_avail / 1048576.0, 0),
+            "percent": alloc["ram_percent"],
+            "source": alloc["ram_source"],
         },
         "disk": {
             "mount": target,
@@ -1125,7 +1399,8 @@ def collect_resources() -> dict:
             "total_gb": round(disk_total / 1073741824.0, 1),
             "used_gb": round(disk_used / 1073741824.0, 1),
             "free_gb": round(max(0, disk_total - disk_used) / 1073741824.0, 1),
-            "percent": disk_pct,
+            "percent": alloc["disk_percent"],
+            "source": alloc["disk_source"],
         },
         "uptime_seconds": round(_uptime_seconds(), 1),
     }

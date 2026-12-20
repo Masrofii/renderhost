@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Beast neofetch: instant, stdlib only, always prints real RAM/CPU/disk."""
+"""Beast neofetch: instant, stdlib only, always prints ALLOCATED specs.
+
+CPU/RAM/disk come from gwcommon.allocated_specs(): finite cgroup limits,
+else VPS_* plan env from provisioning, else the host labelled "host shared"
+-- never the shared physical box passed off as the customer's VPS."""
 import json
 import os
 import platform
@@ -61,12 +65,47 @@ def bar(pct, width=20):
     filled = max(0, min(width, round(pct / 100 * width)))
     return "█" * filled + "░" * (width - filled)
 
+def allocated(host_mem_total, host_mem_used, disk_total, disk_used):
+    try:
+        import gwcommon
+        return gwcommon.allocated_specs(
+            host_mem_total=host_mem_total, host_mem_used=host_mem_used,
+            disk_total=disk_total, disk_used=disk_used)
+    except Exception:
+        pass
+    # Fallback (gwcommon not beside us): env plan specs or labelled host.
+    def envf(key):
+        try:
+            v = float(os.environ.get(key) or 0)
+            return v if v > 0 else None
+        except ValueError:
+            return None
+    cores, ram_mb, disk_gb = envf("VPS_CPU_CORES"), envf("VPS_RAM_MB"), envf("VPS_DISK_GB")
+    plan = (os.environ.get("VPS_PLAN_NAME") or "").strip() or None
+    ram_total = int(ram_mb * 1048576) if ram_mb else host_mem_total
+    ram_used = min(host_mem_used, ram_total) if ram_mb else host_mem_used
+    d_total = int(disk_gb * 1073741824) if disk_gb else disk_total
+    shared = not (cores and ram_mb)
+    return {"plan_name": plan,
+            "display_host": (os.environ.get("VPS_NAME") or "").strip()
+                            or ("vps" if plan else socket.gethostname().split(".")[0]),
+            "cpu_cores": int(cores) if cores and cores == int(cores) else (cores or (os.cpu_count() or 1)),
+            "cpu_source": "env" if cores else "host",
+            "ram_total_bytes": ram_total, "ram_used_bytes": ram_used,
+            "ram_source": "env" if ram_mb else "host",
+            "ram_percent": ram_used * 100 / ram_total if ram_total else 0,
+            "disk_total_bytes": d_total,
+            "disk_used_bytes": min(disk_used, d_total) if d_total else disk_used,
+            "disk_source": "env" if disk_gb else "statvfs",
+            "disk_percent": min(disk_used, d_total) * 100 / d_total if d_total else 0,
+            "shared_host": shared,
+            "label": "host shared" if shared else "allocated"}
+
 
 def main():
     color = sys.stdout.isatty() and os.environ.get("TERM") not in ("", "dumb")
     g, b, r, d = (G, B, R, D) if color else ("", "", "", "")
     user = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
-    host = socket.gethostname()
     os_name = "Debian GNU/Linux 12 (bookworm)"
     for line in read("/etc/os-release").splitlines():
         if line.startswith("PRETTY_NAME="):
@@ -75,24 +114,29 @@ def main():
     for line in read("/proc/cpuinfo").splitlines():
         if line.lower().startswith("model name"):
             cpu = line.split(":", 1)[1].strip(); break
-    cores = os.cpu_count() or 1
     try:
         load = " ".join(f"{x:.2f}" for x in os.getloadavg())
     except OSError:
         load = "?"
     mem = meminfo()
-    total = mem.get("MemTotal", 0)
-    avail = mem.get("MemAvailable", mem.get("MemFree", 0))
-    used = max(0, total - avail)
-    pct = used * 100 / total if total else 0
+    host_total = mem.get("MemTotal", 0)
+    host_avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+    host_used = max(0, host_total - host_avail)
     swap_total, swap_free = mem.get("SwapTotal", 0), mem.get("SwapFree", 0)
     data = os.environ.get("GATEWAY_DATA_DIR", "/data")
     try:
         du = shutil.disk_usage(data if os.path.isdir(data) else "/")
-        disk = f"{fmt(du.used)} / {fmt(du.total)} ({du.used*100/du.total:.0f}%)" if du.total else "?"
-        disk_pct = du.used * 100 / du.total if du.total else 0
+        fs_total, fs_used = du.total, du.used
     except OSError:
-        disk, disk_pct = "?", 0
+        fs_total = fs_used = 0
+    alloc = allocated(host_total, host_used, fs_total, fs_used)
+    host = alloc["display_host"]
+    cores = alloc["cpu_cores"]
+    total, used, pct = (alloc["ram_total_bytes"], alloc["ram_used_bytes"],
+                        alloc["ram_percent"])
+    disk_pct = alloc["disk_percent"]
+    disk = (f"{fmt(alloc['disk_used_bytes'])} / {fmt(alloc['disk_total_bytes'])}"
+            f" ({disk_pct:.0f}%)" if alloc["disk_total_bytes"] else "?")
     try:
         up = float(read("/proc/uptime").split()[0])
     except (ValueError, IndexError):
@@ -120,17 +164,27 @@ def main():
     except (OSError, ValueError):
         pass
     shell = os.path.basename(os.environ.get("SHELL", "bash"))
+    cpu_lbl = (f"{cores} cores, host shared" if alloc["cpu_source"] == "host"
+               else f"{cores} allocated cores")
+    mem_lbl = " (host shared)" if alloc["ram_source"] == "host" else ""
+    disk_lbl = " allocated" if alloc["disk_source"] == "env" else ""
     rows = [
         f"{g}{user}{r}@{g}{host}{r}",
         "-" * max(20, len(user) + len(host) + 1),
         f"{b}OS:{r} {os_name} {platform.machine()}",
         f"{b}Host:{r} {host}",
+    ]
+    if alloc.get("plan_name"):
+        rows.append(f"{b}Plan:{r} {alloc['plan_name']} "
+                    f"({cores} CPU · {fmt(total)} RAM"
+                    f"{' · ' + fmt(alloc['disk_total_bytes']) + ' disk' if alloc['disk_source'] == 'env' else ''})")
+    rows += [
         f"{b}Kernel:{r} {platform.release()}",
         f"{b}Uptime:{r} {uptime}",
-        f"{b}CPU:{r} {cpu or 'unknown'} ({cores} cores) load {load}",
-        f"{b}Memory:{r} {fmt(used)} / {fmt(total)} ({pct:.0f}%) {g}{bar(pct)}{r}",
+        f"{b}CPU:{r} {cpu or 'unknown'} ({cpu_lbl}) host load {load}",
+        f"{b}Memory:{r} {fmt(used)} / {fmt(total)} ({pct:.0f}%){mem_lbl} {g}{bar(pct)}{r}",
         f"{b}Swap:{r} {fmt(max(0, swap_total-swap_free))} / {fmt(swap_total)}",
-        f"{b}Disk ({data}):{r} {disk} {g}{bar(disk_pct)}{r}",
+        f"{b}Disk ({data}):{r} {disk}{disk_lbl} {g}{bar(disk_pct)}{r}",
         f"{b}Shell:{r} {shell}",
     ]
     if quota:
