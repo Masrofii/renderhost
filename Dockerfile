@@ -75,7 +75,7 @@ RUN mkdir -p /data /run/sshd /usr/local/bin \
     && chmod 755 /usr/local/bin/cloudflared /usr/local/bin/tailscale \
         /usr/local/bin/tailscaled /usr/local/lib/libnoaudit.so
 
-COPY gwcommon.py gwweb.py gateway.py gwshell.py gwpanel.py gwrender.py gwmonitor.py /usr/local/bin/
+COPY gwcommon.py gwui.py gwweb.py gateway.py gwshell.py gwpanel.py gwrender.py gwmonitor.py /usr/local/bin/
 COPY gw-neofetch /usr/local/bin/gw-neofetch
 COPY gw-shell /usr/local/bin/gw-shell
 

@@ -11,94 +11,9 @@ import time
 
 import gwcommon as C
 import gwpanel
+import gwui
 
-CSS = """
-:root{--bg:#070b14;--panel:#0e1626;--panel2:#121d33;--line:#1e2d4a;--txt:#e6edf7;
---muted:#8aa0c2;--accent:#38bdf8;--accent2:#a78bfa;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
-*{box-sizing:border-box}html,body{margin:0;padding:0}
-body{font-family:'Segoe UI',Tahoma,system-ui,-apple-system,sans-serif;background:
-radial-gradient(1100px 600px at 85% -10%,rgba(56,189,248,.16),transparent 60%),
-radial-gradient(900px 500px at -10% 20%,rgba(167,139,250,.14),transparent 60%),var(--bg);
-color:var(--txt);min-height:100vh;padding:28px 18px 44px}
-.wrap{max-width:1080px;margin:0 auto}
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;margin-bottom:22px}
-.brand{display:flex;align-items:center;gap:12px}
-.logo{width:46px;height:46px;border-radius:13px;background:linear-gradient(135deg,var(--accent),var(--accent2));
-display:grid;place-items:center;font-weight:800;font-size:19px;color:#06101f;box-shadow:0 8px 28px rgba(56,189,248,.35)}
-h1{font-size:22px;margin:0;letter-spacing:.2px}
-.sub{color:var(--muted);font-size:13px;margin-top:3px}
-.pill{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;font-weight:700;
-font-size:13px;border:1px solid var(--line);background:var(--panel)}
-.pill .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 12px var(--ok)}
-.pill.bad .dot{background:var(--bad);box-shadow:0 0 12px var(--bad)}
-.pill.bad{border-color:rgba(248,113,113,.5);color:#fecaca}
-.pill.ok{border-color:rgba(52,211,153,.4);color:#bbf7d0}
-.grid{display:grid;grid-template-columns:1.15fr .85fr;gap:16px}
-@media(max-width:840px){.grid{grid-template-columns:1fr}}
-.card{background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0));background-color:var(--panel);
-border:1px solid var(--line);border-radius:16px;padding:18px 20px;box-shadow:0 10px 30px rgba(0,0,0,.25)}
-.card h2{font-size:13px;text-transform:uppercase;letter-spacing:1.1px;color:var(--muted);margin:0 0 12px}
-.big{font-family:Consolas,'Cascadia Mono',monospace;font-size:20px;font-weight:700;color:#7dd3fc;word-break:break-all}
-.addr{font-family:Consolas,'Cascadia Mono',monospace;font-size:14px;color:#c7d8f2;word-break:break-all;line-height:1.75}
-.lbl{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.8px;margin-top:12px;display:block}
-.ar{color:var(--muted);font-size:12px;font-weight:400;letter-spacing:0}
-code,pre{font-family:Consolas,'Cascadia Mono',monospace}
-pre.cmd{background:#060a12;border:1px solid var(--line);border-radius:11px;padding:12px 14px;overflow-x:auto;
-font-size:12.5px;color:#a5f3fc;margin:8px 0 0;line-height:1.6}
-.copy{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:7px 11px;
-cursor:pointer;font-size:12px;margin-top:10px}.copy:hover{border-color:var(--accent)}
-.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:4px}
-.stat{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:11px 12px}
-.stat .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.8px}
-.stat .v{font-size:17px;font-weight:700;margin-top:4px}
-.stat .s{color:var(--muted);font-size:12px;margin-top:2px}
-.meter{height:8px;background:#081120;border-radius:99px;overflow:hidden;margin-top:7px;border:1px solid #16243d}
-.meter span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent2))}
-.meter.warn span{background:linear-gradient(90deg,#fbbf24,#f59e0b)}
-.meter.bad span{background:linear-gradient(90deg,#f87171,#ef4444)}
-.row{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
-.users{margin-top:6px}
-.user{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:11px 13px;margin-top:9px}
-.mono{font-family:Consolas,'Cascadia Mono',monospace}
-.tags{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.tag{font-size:12px;padding:4px 9px;border-radius:99px;border:1px solid var(--line);background:var(--panel2);color:var(--muted)}
-.tag.ok{color:#bbf7d0;border-color:rgba(52,211,153,.35)}
-.tag.bad{color:#fecaca;border-color:rgba(248,113,113,.45)}
-.foot{color:var(--muted);font-size:12px;text-align:center;margin-top:22px;line-height:1.7}
-.kv{display:grid;grid-template-columns:165px 1fr;gap:5px 10px;font-size:13.5px;line-height:1.6}
-.kv .k{color:var(--muted)}
-.full{grid-column:1/-1}
-.layout{display:grid;grid-template-columns:240px 1fr;gap:16px}
-.side{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px 14px;align-self:start;position:sticky;top:16px}
-.brand2{display:flex;gap:11px;align-items:center;margin-bottom:14px}
-.nav{display:flex;flex-direction:column;gap:4px}
-.nav a{display:flex;gap:10px;align-items:center;padding:9px 12px;border-radius:10px;color:var(--txt);text-decoration:none;font-size:14px;cursor:pointer;border:1px solid transparent}
-.nav a:hover{background:var(--panel2)}
-.nav a.on{background:rgba(56,189,248,.10);border-color:rgba(56,189,248,.35)}
-.side .tok{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
-.view{display:none}.view.on{display:block}
-.card2{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin-top:16px}
-.card2 h2{font-size:13px;text-transform:uppercase;letter-spacing:1.1px;color:var(--muted);margin:0 0 12px}
-table.t{width:100%;border-collapse:collapse;font-size:13.5px}
-table.t th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.8px;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
-table.t td{padding:10px;border-bottom:1px solid rgba(30,45,74,.5);vertical-align:middle}
-.btn{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:9px;padding:6px 12px;cursor:pointer;font-size:12.5px}
-.btn:hover{border-color:var(--accent)}
-.btn.pr{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#06101f;border:none;font-weight:700}
-.btn.dng{color:#fecaca;border-color:rgba(248,113,113,.45)}
-.btn:disabled{opacity:.45;cursor:not-allowed}
-.inp{background:#060a12;border:1px solid var(--line);border-radius:9px;color:var(--txt);padding:8px 10px;font-size:13px;width:100%}
-.inp:focus{outline:none;border-color:var(--accent)}
-textarea.inp{font-family:Consolas,'Cascadia Mono',monospace;min-height:84px;resize:vertical}
-.frm{display:grid;gap:10px;max-width:520px}
-.msg{font-size:13px;margin-top:10px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
-.msg.err{color:#fecaca}.msg.ok{color:#bbf7d0}
-.logbox{background:#04070d;border:1px solid var(--line);border-radius:11px;padding:12px;font-family:Consolas,'Cascadia Mono',monospace;font-size:12px;line-height:1.55;max-height:430px;overflow:auto;white-space:pre-wrap;color:#9fb6dd}
-.statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
-.dotsm{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok);margin-right:7px}
-.dotsm.bad{background:var(--bad);box-shadow:0 0 10px var(--bad)}
-@media(max-width:900px){.statgrid{grid-template-columns:repeat(2,1fr)}.layout{grid-template-columns:1fr}.side{position:static}}
-"""
+CSS = gwui.CSS  # shared COMMANDOR VPS STUDIO design system (gwui.py)
 
 
 def _esc(v) -> str:
@@ -299,21 +214,24 @@ def render_html(status: dict) -> str:
         + _component_tag("quota monitor", True, f"{C.quota_interval_sec():g}s")
     )
 
+    relay = status.get("relay", {}) or {}
+    pub = relay.get("public_ssh", {}) or {}
+    relay_txt = (f"Termius relay live · {pub.get('host')}:{pub.get('port')}"
+                 if pub.get("host") else "Termius relay starting…")
     body = f"""
+{gwui.topnav('home')}
 <div class="wrap">
-  <header>
-    <div class="brand">
-      <div class="logo">SSH</div>
-      <div>
-        <h1>SSH Gateway <span style="color:var(--muted);font-weight:500;font-size:15px">· بوابة SSH</span></h1>
-        <div class="sub">Static address over Cloudflare Tunnel · isolated accounts &amp; quotas · self-repairing</div>
-      </div>
+  <header class="pagehead">
+    <div>
+      <h1 style="font-size:26px">Live status <span class="ar">· الحالة المباشرة</span></h1>
+      <div class="sub">{_esc(relay_txt)} · {_esc(len(users))} isolated account(s) ·
+      {_esc(ssh_host)} · self-repairing</div>
     </div>
     {status_pill}
   </header>
 
   {gwpanel.render_landing_section()}
-  <div class="grid">
+  <div class="grid2" id="status">
     <div class="card">
       <h2>Static address &amp; IPv6 <span class="ar">· العنوان الثابت وعنوان IPv6</span></h2>
       <div class="big">{_esc(ssh_host)}</div>
@@ -329,7 +247,7 @@ def render_html(status: dict) -> str:
       <div class="addr">https://{_esc(web_host)}</div>
     </div>
 
-    <div class="card">
+    <div class="card" id="connect">
       <h2>SSH connection <span class="ar">· طريقة الاتصال</span></h2>
       <div style="font-size:13px;color:var(--muted);line-height:1.7">
         <strong style="color:var(--txt)">1. Termius easy connect (recommended):</strong>
@@ -358,7 +276,7 @@ def render_html(status: dict) -> str:
       <div class="addr" style="font-size:12px">{_esc(fp)}</div>
     </div>
 
-    <div class="card">
+    <div class="card" id="signup">
       <h2>Get an account <span class="ar">· طلب حساب</span></h2>
       <div class="sub" style="line-height:1.7;margin-bottom:10px">
         Request an isolated SSH account with your public key. This only sends a
@@ -369,14 +287,14 @@ def render_html(status: dict) -> str:
         <span class="mono">.pub</span> line below (never your private key).
       </div>
       <form id="signupForm" method="post" action="/signup">
-        <span class="lbl" style="margin-top:0">Username</span>
+        <label class="lbl" for="suName" style="margin-top:0">Username</label>
         <input id="suName" class="inp" name="name" pattern="[a-z_][a-z0-9_-]{{0,31}}"
                title="lowercase letters/digits/_/-" placeholder="e.g. dev_user" required
                style="margin-top:6px" autocomplete="username">
-        <span class="lbl">SSH public key</span>
+        <label class="lbl" for="suKey">SSH public key</label>
         <textarea id="suKey" class="inp" name="pubkey" required maxlength="4096"
                   placeholder="ssh-ed25519 AAAA... you@host" style="margin-top:6px"></textarea>
-        <span class="lbl">Quota request (MB, optional, max {_esc(C.SIGNUP_MAX_QUOTA_MB)})</span>
+        <label class="lbl" for="suQuota">Quota request (MB, optional, max {_esc(C.SIGNUP_MAX_QUOTA_MB)})</span>
         <input id="suQuota" class="inp" name="quota_mb" type="number" min="1"
                max="{_esc(C.SIGNUP_MAX_QUOTA_MB)}" placeholder="default"
                style="margin-top:6px;max-width:180px">
@@ -421,10 +339,11 @@ def render_html(status: dict) -> str:
     </div>
   </div>
 
-  <div class="foot">
-    SSH Gateway v{_esc(gw.get('version', C.VERSION))} · page refreshes every 15s · {_esc(gw.get('generated_at', ''))}<br>
-    Open-source trust: verify the host key fingerprint on first connect. · <a href="/admin" style="color:var(--accent)">Admin manager</a>
-  </div>
+  <div class="sub" style="text-align:center;margin-top:18px">
+    COMMANDOR VPS STUDIO v{_esc(gw.get('version', C.VERSION))} · live data refreshes every 15s ·
+    {_esc(gw.get('generated_at', ''))}<br>
+    Open-source trust: verify the host key fingerprint on first connect.</div>
+  {gwui.footer()}
 </div>
 <script>
 var suDirty=false;
@@ -451,10 +370,8 @@ document.getElementById('signupForm').addEventListener('submit',function(e){{
 setTimeout(function(){{if(!suDirty)location.reload();}},15000);
 </script>
 """
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>SSH Gateway · " + _esc(ssh_host) + "</title><style>" + CSS + "</style></head><body>"
-            + body + "</body></html>")
+    return (gwui.head("COMMANDOR VPS STUDIO · " + str(ssh_host))
+            + "<body>" + body + "</body></html>")
 
 
 # --------------------------------------------------------------------------- admin manager
@@ -477,10 +394,12 @@ function api(path,method,body){
     return r.json().catch(function(){return null;}).then(function(j){return{status:r.status,doc:j||{}};});
   });
 }
-function showView(id){
+function showView(id,target){
   document.querySelectorAll(".view").forEach(function(v){v.classList.remove("on");});
-  document.querySelectorAll(".nav a").forEach(function(a){a.classList.toggle("on",a.dataset.view===id);});
+  document.querySelectorAll(".nav a[data-view]").forEach(function(a){
+    a.classList.toggle("on",a.dataset.view===id&&(!target||a.dataset.target===target));});
   var v=$("view-"+id);if(v)v.classList.add("on");
+  if(target){var t=$(target);if(t)setTimeout(function(){t.scrollIntoView({behavior:"smooth",block:"start"});},30);}
   if(id==="logs")loadLogs();
   if(id==="users")refreshAdminUsers();
   if(id==="processes")loadProcesses();
@@ -910,7 +829,7 @@ function panelServerAction(id,action){
 }
 function init(){
   $("tokIn").value=token();
-  document.querySelectorAll(".nav a").forEach(function(a){a.addEventListener("click",function(){showView(a.dataset.view);});});
+  document.querySelectorAll(".nav a[data-view]").forEach(function(a){a.addEventListener("click",function(e){e.preventDefault();showView(a.dataset.view,a.dataset.target);});});
   $("fCancel").addEventListener("click",resetForm);
   $("fForm").addEventListener("submit",function(e){e.preventDefault();submitUser();});
   refreshStatus().then(refreshAdminUsers).catch(function(){});
@@ -935,31 +854,37 @@ def render_admin(status: dict) -> str:
     except (TypeError, ValueError):
         initial = "{}"
     body = f"""
+{gwui.topnav()}
 <div class="wrap" style="max-width:1360px">
-  <header style="margin-bottom:14px">
-    <div class="brand">
-      <div class="logo">SSH</div>
-      <div>
-        <h1>SSH Gateway Manager</h1>
-        <div class="sub">gateway · {_esc(gw.get('web_host', ''))} · isolated accounts &amp; quotas</div>
-      </div>
+  <header class="pagehead">
+    <div>
+      <h1 style="font-size:26px">Admin · COMMANDOR <span style="color:var(--accent)">VPS STUDIO</span></h1>
+      <div class="sub">SSH Gateway Manager · {_esc(gw.get('web_host', ''))} · owner control for users, plans, dedicated VPS and diagnostics</div>
     </div>
-    <div style="display:flex;gap:10px;align-items:center">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <span class="pill" data-online-pill role="status"><span class="dot"></span>Checking…</span>
       <span class="pill ok" id="pill"><span class="dot"></span>…</span>
+      <a class="btn" href="/panel">Panel</a><a class="btn" href="/">Home</a>
       <button class="btn pr" onclick="refreshStatus().then(refreshAdminUsers)">Refresh</button>
     </div>
   </header>
 
   <div class="layout">
     <aside class="side">
-      <div class="nav">
-        <a data-view="overview" class="on">▣ Overview</a>
-        <a data-view="users">⛁ Users</a>
-        <a data-view="processes">⚙ Processes</a>
-        <a data-view="health">✚ Health &amp; Repairs</a>
-        <a data-view="logs">☰ Logs</a>
-        <a data-view="connection">⇢ Connection Info</a>
-      </div>
+      <div class="brand">COMMANDOR<br><span>VPS STUDIO</span></div>
+      <nav class="nav" aria-label="Admin sections">
+        <a href="#view-overview" data-view="overview" class="on">▣ Overview</a>
+        <a href="#adminPanelUsers" data-view="users" data-target="adminPanelUsers">⛁ Users</a>
+        <a href="#adminVpsOrders" data-view="users" data-target="adminVpsOrders">▦ Dedicated VPS orders</a>
+        <a href="#adminSshUsers" data-view="users" data-target="adminSshUsers">⌁ SSH users</a>
+        <a href="#adminSignups" data-view="users" data-target="adminSignups">✉ Signup requests</a>
+        <a href="#view-processes" data-view="processes">⚙ Processes</a>
+        <a href="#view-health" data-view="health">✚ Health &amp; Repairs</a>
+        <a href="#view-logs" data-view="logs">☰ Logs / Diagnostics</a>
+        <a href="#view-connection" data-view="connection">⇢ Connection Info</a>
+        <a href="/panel">◈ Panel (Studio)</a>
+        <a href="/">⌂ Home</a>
+      </nav>
       <div class="tok">
         <span class="lbl" style="margin-top:0">Admin token</span>
         <input id="tokIn" class="inp" type="password" placeholder="GATEWAY_ADMIN_TOKEN" autocomplete="off" style="margin-top:7px">
@@ -1001,7 +926,7 @@ def render_admin(status: dict) -> str:
           <h2 id="fTitle">Add user</h2>
           <div class="frm" id="fForm">
             <input type="hidden" id="fEdit">
-            <div><span class="lbl" style="margin-top:0">Username</span><input id="fName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" title="lowercase letters/digits/_/-" required></div>
+            <div><label class="lbl" for="suName" style="margin-top:0">Username</label><input id="fName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" title="lowercase letters/digits/_/-" required></div>
             <div><span class="lbl" style="margin-top:0">SSH public keys (one per line)</span><textarea id="fKeys" class="inp" placeholder="ssh-ed25519 AAAA... user@host"></textarea></div>
             <div><span class="lbl" style="margin-top:0">SSH password (min 12 chars; key and/or password required)</span>
             <input id="fPw" class="inp" type="password" autocomplete="new-password" placeholder="set / change SSH password">
@@ -1015,14 +940,14 @@ def render_admin(status: dict) -> str:
             </div>
           </div>
         </div>
-        <div class="card2">
-          <h2>Users</h2>
+        <div class="card2" id="adminSshUsers">
+          <h2>SSH users</h2>
           <div id="uNote"></div>
           <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Auth</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="uBody"></tbody></table>
           <div class="sub" style="margin-top:10px">Delete keeps the user's data folder. Users from the GATEWAY_USERS env are managed in the Render dashboard, not here.</div>
         </div>
-        <div class="card2">
+        <div class="card2" id="adminSignups">
           <h2>Pending signup requests</h2>
           <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Keys</th><th>Requested</th><th>Actions</th></tr></thead>
           <tbody id="sBody"></tbody></table>
@@ -1032,7 +957,7 @@ def render_admin(status: dict) -> str:
           <h2>Create panel user (owner)</h2>
           <div class="sub" style="margin-bottom:10px">You create the account and assign the plan — no need for the customer to register. They log in at <span class="mono">/login</span> and can enable 2FA themselves. Creating another <b>owner</b> (unlimited + full admin control) needs your owner login (admin token cannot), the confirm tick, and — if <span class="mono">PANEL_OWNER_USERNAMES</span> is set — their name listed there.</div>
           <div class="frm">
-            <div><span class="lbl" style="margin-top:0">Username</span><input id="cuName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="customer1"></div>
+            <div><label class="lbl" for="suName" style="margin-top:0">Username</label><input id="cuName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="customer1"></div>
             <div><span class="lbl" style="margin-top:0">Panel password (min 8; or generate)</span>
             <input id="cuPw" class="inp" type="password" autocomplete="new-password" placeholder="set password">
             <label class="sub"><input type="checkbox" id="cuGenPw" checked> Generate password (shown once, copy/download)</label></div>
@@ -1052,7 +977,7 @@ def render_admin(status: dict) -> str:
             <div id="cuOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
           </div>
         </div>
-        <div class="card2">
+        <div class="card2" id="adminPanelUsers">
           <h2>Panel users (VPS + bot hosting)</h2>
           <table class="t"><thead><tr><th>User</th><th>Plan</th><th>Servers</th><th>Storage</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="pBody"></tbody></table>
@@ -1085,7 +1010,7 @@ def render_admin(status: dict) -> str:
             <div id="avOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
           </div>
         </div>
-        <div class="card2">
+        <div class="card2" id="adminVpsOrders">
           <h2>Dedicated VPS orders (Render instances)</h2>
           <div class="sub" id="vpsWarn" style="margin-bottom:10px">loading…</div>
           <table class="t"><thead><tr><th>Customer</th><th>Specs</th><th>Price / cost</th><th>Status</th><th>Termius</th><th>Actions</th></tr></thead>
@@ -1149,18 +1074,16 @@ def render_admin(status: dict) -> str:
     </main>
   </div>
 
-  <div class="foot">
-    SSH Gateway Manager · v{_esc(gw.get('version', C.VERSION))} · Render Frankfurt · Cloudflare Tunnel{relay_note}<br>
-    Host key: verify before first connect — trust on first use is your responsibility.
-  </div>
+  <div class="sub" style="text-align:center;margin-top:18px">
+    COMMANDOR VPS STUDIO Admin · v{_esc(gw.get('version', C.VERSION))} · Render Frankfurt{relay_note}<br>
+    Host key: verify before first connect — trust on first use is your responsibility.</div>
+  {gwui.footer()}
 </div>
 <script>window.GW_INITIAL = {initial};</script>
 <script>{ADMIN_JS}</script>
 """
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>SSH Gateway Manager · " + _esc(gw.get("web_host", "")) + "</title><style>" + CSS + "</style></head><body>"
-            + body + "</body></html>")
+    return (gwui.head("Admin · COMMANDOR VPS STUDIO")
+            + "<body>" + body + "</body></html>")
 
 
 def main(argv=None) -> int:

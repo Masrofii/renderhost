@@ -31,6 +31,7 @@ import urllib.parse
 
 import gwcommon as C
 import gwmonitor as M
+import gwui
 import gwrender as R
 
 try:
@@ -1770,77 +1771,13 @@ class Panel:
 
 
 # --------------------------------------------------------------------------- HTML
-PANEL_CSS = """
-:root{--bg:#070b14;--panel:#0e1626;--panel2:#121d33;--line:#1e2d4a;--txt:#e6edf7;
---muted:#8aa0c2;--accent:#38bdf8;--accent2:#a78bfa;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
-*{box-sizing:border-box}body{margin:0;font-family:'Segoe UI',Tahoma,system-ui,sans-serif;color:var(--txt);
-background:radial-gradient(1100px 600px at 85% -10%,rgba(56,189,248,.16),transparent 60%),var(--bg);
-min-height:100vh;padding:28px 18px 44px}
-.wrap{max-width:1080px;margin:0 auto}h1{font-size:30px;margin:0 0 8px}h2{font-size:18px;margin:0 0 10px}
-.sub{color:var(--muted);line-height:1.7;font-size:14px}.card{background:var(--panel);border:1px solid var(--line);
-border-radius:16px;padding:18px 20px;margin-top:16px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
-.price{font-size:30px;font-weight:800}.btn{display:inline-block;background:var(--panel2);color:var(--txt);
-border:1px solid var(--line);border-radius:10px;padding:9px 15px;cursor:pointer;font-size:14px;text-decoration:none}
-.btn.pr{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#06101f;font-weight:700;border:0}
-.btn.danger{border-color:rgba(248,113,113,.5);color:#fecaca}.inp{width:100%;background:#060a12;color:var(--txt);
-border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:6px;font-size:14px}
-textarea.inp{min-height:90px;font-family:Consolas,monospace}label{font-size:12px;color:var(--muted);
-text-transform:uppercase;letter-spacing:.8px;display:block;margin-top:12px}
-.msg{margin-top:12px;font-size:14px}.msg.ok{color:var(--ok)}.msg.err{color:var(--bad)}
-.tag{display:inline-block;padding:3px 9px;border-radius:99px;border:1px solid var(--line);font-size:12px}
-.tag.ok{color:#bbf7d0}.tag.bad{color:#fecaca}pre{background:#060a12;border:1px solid var(--line);
-border-radius:11px;padding:12px;overflow:auto;font-size:12.5px;color:#a5f3fc;max-height:320px}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
-.mono{font-family:Consolas,monospace}a{color:var(--accent)}
-
-/* COMMANDOR VPS STUDIO shell */
-:root{--bg:#090b0a;--panel:#111614;--panel2:#161c19;--line:#1f2e28;--txt:#f8fafc;--muted:#94a39b;--accent:#10b981;--accent2:#22c55e;--ok:#22c55e}
-body{background:#090b0a;padding:0}
-.studio{display:flex;min-height:100vh}
-.sidebar{width:230px;flex:0 0 230px;background:#0d100f;border-right:1px solid var(--line);padding:20px 14px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh;box-sizing:border-box}
-.brand{font-weight:800;letter-spacing:.4px;font-size:17px;line-height:1.35;margin:2px 8px 22px}
-.brand span{color:var(--accent)}
-.navbtn{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:transparent;border:1px solid transparent;color:var(--txt);padding:11px 12px;border-radius:10px;cursor:pointer;font-size:15px;margin-bottom:4px}
-.navbtn:hover{background:var(--panel2)}
-.navbtn.active{background:var(--panel2);border-color:var(--line);color:#fff}
-.navbtn .dot{width:8px;height:8px;border-radius:99px;background:#334155;flex:0 0 8px}
-.navbtn.active .dot{background:var(--accent);box-shadow:0 0 10px rgba(16,185,129,.8)}
-.sidefoot{margin-top:auto;border-top:1px solid var(--line);padding-top:14px}
-.sideuser{font-family:Consolas,monospace;font-size:12.5px;color:var(--muted);margin:0 8px 10px;word-break:break-all}
-.disconnect{width:100%;background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.35);color:#fca5a5;padding:10px;border-radius:10px;cursor:pointer;font-weight:700}
-.main{flex:1;min-width:0;padding:22px 26px 44px;max-width:1440px;margin:0 auto;width:100%;box-sizing:border-box}
-.topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:6px}
-.topbar h1{font-size:26px;margin:0}
-.online{display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(34,197,94,.4);color:#86efac;padding:7px 14px;border-radius:99px;font-weight:700;background:rgba(34,197,94,.08)}
-.online i{width:9px;height:9px;border-radius:99px;background:var(--ok);box-shadow:0 0 10px rgba(34,197,94,.9)}
-.view{display:none}.view.active{display:block}
-.card{background:var(--panel);border-color:var(--line);border-radius:14px}
-.btn.pr{background:var(--accent);color:#04120c}
-.statgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin-top:16px}
-.graphgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px}
-.statcard,.graphcard{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;min-width:0}
-.statlabel{font-size:12.5px;color:var(--muted);margin-bottom:7px}
-.statvalue{font-size:17px;font-weight:800;line-height:1.45;word-break:break-word}
-.statsub{font-size:13px;color:var(--muted);margin-top:3px}
-.membar{height:6px;background:#0d110f;border:1px solid var(--line);border-radius:99px;margin-top:10px;overflow:hidden}
-.membar i{display:block;height:100%;background:linear-gradient(90deg,#10b981,#22c55e);width:0%}
-.graphcard canvas{width:100%;height:74px;display:block;margin-top:10px}
-.bigmetric{font-size:21px;font-weight:800}
-table.proc{width:100%;border-collapse:collapse;font-size:13.5px}
-table.proc th{text-align:left;color:var(--muted);font-weight:600;padding:10px 8px;border-bottom:1px solid var(--line)}
-table.proc td{padding:9px 8px;border-bottom:1px solid rgba(31,46,40,.55);font-family:Consolas,monospace;vertical-align:top}
-table.proc tr{cursor:pointer}table.proc tr.sel td{background:rgba(16,185,129,.09)}
-.procwrap{overflow:auto;max-height:520px}
-@media(max-width:1100px){.statgrid{grid-template-columns:repeat(2,1fr)}.graphgrid{grid-template-columns:1fr}}
-@media(max-width:760px){.studio{flex-direction:column}.sidebar{width:100%;flex:none;height:auto;position:static;flex-direction:row;flex-wrap:wrap;align-items:center}.brand{width:100%}.navbtn{width:auto}.sidefoot{margin:0 0 0 auto;border:0;padding:0}.sideuser{display:none}.main{padding:16px 14px 36px}.statgrid{grid-template-columns:1fr}}
-"""
+PANEL_CSS = gwui.CSS  # shared COMMANDOR VPS STUDIO design system (gwui.py)
 
 
 def _page(title: str, body: str) -> str:
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            f"<title>{_esc(title)}</title><style>{PANEL_CSS}</style></head><body>"
-            f"<div class=\"wrap\">{body}</div></body></html>")
+    return (gwui.head(title) + "<body>" + gwui.topnav()
+            + f"<div class=\"wrap\">{body}" + gwui.footer()
+            + "</div></body></html>")
 
 
 def render_landing_section() -> str:
@@ -1870,8 +1807,8 @@ def render_landing_section() -> str:
             f"SSH password or key · Termius endpoint</div>"
             f"<div style='margin-top:12px'><a class='btn pr' href='/panel'>Buy {_esc(spec['label'])}</a></div></div>")
     return f"""
-<section class="card" style="margin-bottom:16px">
-  <h1>COMMANDOR VPS STUDIO</h1><div class="sub" style="font-size:16px;color:var(--txt)">Your SSH VPS + bot servers, one clean studio: Terminal · File Explorer · Hosting · Monitor.</div>
+<section class="card hero" id="home" style="margin-bottom:16px">
+  <h1>COMMANDOR <span>VPS STUDIO</span></h1><div class="sub" style="font-size:16px;color:var(--txt)">Your SSH VPS + bot servers, one clean studio: Terminal · File Explorer · Hosting · Monitor.</div>
   <div class="sub">Create an account, choose a plan, launch an isolated SSH VPS or a 24/7 bot
   server (Discord / Telegram / Python / Node / Bash / static), then control it from the panel:
   start, stop, live console, file manager and env vars. Or buy a <b>dedicated VPS</b>:
@@ -1883,18 +1820,18 @@ def render_landing_section() -> str:
   </div>
   <div class="sub" style="margin-top:12px">Templates: {templates}</div>
 </section>
-<section style="margin-bottom:16px"><h2>Dedicated VPS — choose your specs</h2>
+<section id="dedicated" style="margin-bottom:16px"><h2>Dedicated VPS — choose your specs</h2>
 <div class="grid">{''.join(vps_cards)}</div>
 <div class="sub" style="margin-top:12px">Each buyer gets a brand-new dedicated instance with its
 own disk and SSH login. Payment is manual{(': ' + _esc(pay)) if pay else ''}.</div></section>
-<section style="margin-bottom:16px"><h2>Plans (shared)</h2><div class="grid">{''.join(cards)}</div>{pay_html}</section>
+<section id="plans" style="margin-bottom:16px"><h2>Plans (shared)</h2><div class="grid">{''.join(cards)}</div>{pay_html}</section>
 """
 
 
 def render_auth_page(mode: str) -> str:
     is_login = mode == "login"
     if not is_login and not registration_enabled():
-        return _page("Registration disabled · Panel", """
+        return _page("Registration disabled · COMMANDOR VPS STUDIO", """
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>Registration disabled</h1>
   <div class="sub">Signups are closed on this panel (dedicated instance).
@@ -1911,18 +1848,18 @@ def render_auth_page(mode: str) -> str:
     body = f"""
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>{title}</h1>
-  <div class="sub">SSH VPS + bot hosting panel</div>
+  <div class="sub">COMMANDOR VPS STUDIO · SSH VPS + bot hosting</div>
   <form id="authForm">
-    <label>Username</label>
+    <label for="username">Username</label>
     <input class="inp" id="username" pattern="[a-z_][a-z0-9_-]{{0,31}}" required autocomplete="username">
-    <label>Password</label>
+    <label for="password">Password</label>
     <input class="inp" id="password" type="password" required minlength="8"
            autocomplete="{'current-password' if is_login else 'new-password'}">
     <div style="margin-top:16px"><button class="btn pr" type="submit" style="width:100%">{title}</button></div>
     <div id="msg" class="msg"></div>
   </form>
   <form id="twofaForm" style="display:none">
-    <label>Authenticator code</label>
+    <label for="twofaCode">Authenticator code</label>
     <input class="inp" id="twofaCode" inputmode="numeric" autocomplete="one-time-code"
            placeholder="123456 or recovery code">
     <div class="sub" style="margin-top:8px">Enter the 6-digit code from your authenticator
@@ -1965,7 +1902,7 @@ document.getElementById('twofaForm').addEventListener('submit',function(e){{
   .catch(function(){{msg.className='msg err';msg.textContent='✗ network error';}});
 }});
 </script>"""
-    return _page(title + " · Panel", body)
+    return _page(title + " · COMMANDOR VPS STUDIO", body)
 
 
 DASHBOARD_JS = r"""
@@ -2530,7 +2467,4 @@ Generate a password for me (shown once)</label>
 </main>
 </div>
 <script>{DASHBOARD_JS}</script>"""
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>COMMANDOR VPS STUDIO</title>"
-            f"<style>{PANEL_CSS}</style></head><body>{body}</body></html>")
+    return gwui.head("COMMANDOR VPS STUDIO · Panel") + f"<body>{body}</body></html>"

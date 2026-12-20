@@ -101,7 +101,7 @@ def main() -> int:
     color_motd = gwweb.render_motd(status, color=True, user="admin")
     check("motd color has ansi", "\033[" in color_motd)
     page = gwweb.render_html(status)
-    for needle in ("SSH Gateway", "ssh.commandor.my.id", "2606:4700:3031::ac43:9dc4",
+    for needle in ("COMMANDOR", "VPS STUDIO", "ssh.commandor.my.id", "2606:4700:3031::ac43:9dc4",
                    "HEALTHY", "gateway.commandor.my.id", "admin", "64 MB", "cloudflared"):
         check(f"html contains {needle!r}", needle in page)
     # HTML escaping
@@ -1510,6 +1510,55 @@ def main() -> int:
     check("gateway: monitor routes + neofetch alias beast",
           "/panel/api/monitor" in _gw and "/panel/api/monitor/kill" in _gw
           and "alias neofetch='gw-neofetch'" in _gw)
+
+    # ---- unified Studio UI across all pages ----
+    import gwui as UI
+    _pages = {
+        "landing": gwweb.render_html(status),
+        "login": P.render_auth_page("login"),
+        "register": P.render_auth_page("register"),
+        "panel": P.render_dashboard(),
+        "admin": gwweb.render_admin(status),
+    }
+    check("unified: one shared design system object",
+          gwweb.CSS is UI.CSS and P.PANEL_CSS is UI.CSS
+          and "--accent:#10b981" in UI.CSS and "--bg:#090b0a" in UI.CSS)
+    check("unified: every page Studio brand + favicon + tokens",
+          all("COMMANDOR" in h and "VPS STUDIO" in h
+              and "data:image/svg+xml" in h and "--accent:#10b981" in h
+              for h in _pages.values()))
+    check("unified: landing nav anchors + session-aware + footer",
+          all(x in _pages["landing"] for x in (
+              'href="/#plans"', 'href="/#dedicated"', 'href="/#status"',
+              'href="/#connect"', 'id="plans"', 'id="dedicated"',
+              'id="status"', 'id="connect"', 'id="signup"',
+              'id="sessionNav"', "/panel/api/me", "data-online-pill",
+              'href="/login"', 'href="/register"', 'href="/panel"',
+              'href="/admin"')))
+    check("unified: landing live status + catalog single source",
+          "isolated account(s)" in _pages["landing"]
+          and "Termius relay" in _pages["landing"]
+          and "Choose Premium" in _pages["landing"]
+          and "COLOSSUS MAX" in _pages["landing"])
+    check("unified: auth pages nav/online/cross-links/2fa kept",
+          all(x in _pages["login"] for x in (
+              "topnav", "data-online-pill", "/health", "twofaForm",
+              "/register", 'href="/"'))
+          and all(x in _pages["register"] for x in (
+              "topnav", "data-online-pill", "/login", 'href="/"')))
+    check("unified: admin studio shell sections + back links",
+          all(x in _pages["admin"] for x in (
+              "topnav", "Admin · COMMANDOR", "Dedicated VPS orders",
+              "SSH users", "Signup requests", "Logs / Diagnostics",
+              'id="adminPanelUsers"', 'id="adminVpsOrders"',
+              'id="adminSshUsers"', 'id="adminSignups"',
+              'href="/panel"', 'href="/"', "data-online-pill",
+              "Panel (Studio)")))
+    check("unified: panel sidebar connected home/admin",
+          'href="/admin"' in _pages["panel"] and 'href="/"' in _pages["panel"]
+          and "Disconnect" in _pages["panel"])
+    check("unified: dockerfile ships gwui",
+          "gwui.py" in _df)
 
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1

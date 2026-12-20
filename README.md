@@ -201,16 +201,21 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 - `gwcommon.py` — config, quota helpers, stats, DNS/network info, offline status, admin guards
 - `gwweb.py` — SSH MOTD renderer, landing/status page, hosted admin manager page
 - `gwpanel.py` — sellable panel: accounts/sessions, plans, bot process manager + watchdog, file manager, SSH-VPS provisioning, dedicated-VPS orders, landing/dashboard rendering
+- `gwui.py` — shared COMMANDOR VPS STUDIO design system (tokens, cards/buttons/inputs/pills/tables, top nav, footer, favicon, session-aware nav + live Online pill) reused by landing, login, register, panel and admin
 - `gwmonitor.py` — VPS STUDIO Monitor backend (/proc CPU/memory/disk/network/processes, masked cmdlines, kill safety gate)
 - `gw-neofetch` — beast neofetch (instant stdlib: real RAM/CPU/disk bars, relay endpoint, quota; `neofetch` alias points here)
 - `gwrender.py` — dedicated-VPS catalog + Render API client (injectable transport), child create-payload builder, child status/Termius endpoint parsing
 
 ## Panel routes
 
-- Pages: `/` landing + pricing + live status, `/register`, `/login`,
-  `/panel` COMMANDOR VPS STUDIO (sidebar Terminal / File Explorer /
-  Hosting / Monitor, live graphs + processes, all panel features),
-  `/admin` admin manager
+- Pages (one connected COMMANDOR VPS STUDIO site, shared `gwui.py`
+  design system + top nav/footer, session-aware Login/Register vs
+  Panel/Admin, live Online pill from `/health`): `/` landing + plans +
+  dedicated specs (single-source catalog) + live status/connect/signup,
+  `/register`, `/login` (2FA step), `/panel` Studio (sidebar Terminal /
+  File Explorer / Hosting / Monitor, live graphs + processes, all panel
+  features), `/admin` Studio admin (Users / Dedicated VPS orders / SSH
+  users / Signup requests / Processes / Logs-Diagnostics sections)
 - Panel API (session cookie + `X-Panel-Request: 1` header on POSTs):
   `POST /panel/api/register|login|logout`, `GET /panel/api/me`,
   `POST /panel/api/login/2fa` (authenticator/recovery code after password),
