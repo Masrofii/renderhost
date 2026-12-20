@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Beast neofetch: instant, stdlib only, always prints real RAM/CPU/disk."""
+import json
+import os
+import platform
+import shutil
+import socket
+import sys
+import time
+
+ART = [
+    "        _,met$$$$$gg.        ",
+    "     ,g$$$$$$$$$$$$$$$P.     ",
+    "   ,g$$P\"     \"\"\"Y$$.\".      ",
+    "  ,$$P'              `$$$.   ",
+    " ',$$P       ,ggs.     `$$b: ",
+    " `d$$'     ,$P\"'   .    $$$  ",
+    "  $$P      d$'     ,    $$P  ",
+    "  $$:      $$.   -    ,d$$'  ",
+    "  $$;      Y$b._   _,d$P'    ",
+    "  Y$$.    `.`\"Y$$$$P\"'       ",
+    "   `$$b      \"-.__           ",
+    "    `Y$$                     ",
+    "     `Y$$.                   ",
+    "       `$$b.                 ",
+    "         `Y$$b.              ",
+    "            `\"Y$b._          ",
+    "                `\"\"\"\"        ",
+]
+G, B, R, D = "\033[1;32m", "\033[1;34m", "\033[0m", "\033[2m"
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def meminfo():
+    out = {}
+    for line in read("/proc/meminfo").splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            parts = v.split()
+            if parts and parts[0].isdigit():
+                out[k] = int(parts[0]) * 1024
+    return out
+
+
+def fmt(n):
+    n = float(n or 0)
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or u == "TB":
+            return f"{n:.1f} {u}" if u != "B" else f"{int(n)} B"
+        n /= 1024
+
+
+def bar(pct, width=20):
+    filled = max(0, min(width, round(pct / 100 * width)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def main():
+    color = sys.stdout.isatty() and os.environ.get("TERM") not in ("", "dumb")
+    g, b, r, d = (G, B, R, D) if color else ("", "", "", "")
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+    host = socket.gethostname()
+    os_name = "Debian GNU/Linux 12 (bookworm)"
+    for line in read("/etc/os-release").splitlines():
+        if line.startswith("PRETTY_NAME="):
+            os_name = line.split("=", 1)[1].strip().strip('"') or os_name
+    cpu = ""
+    for line in read("/proc/cpuinfo").splitlines():
+        if line.lower().startswith("model name"):
+            cpu = line.split(":", 1)[1].strip(); break
+    cores = os.cpu_count() or 1
+    try:
+        load = " ".join(f"{x:.2f}" for x in os.getloadavg())
+    except OSError:
+        load = "?"
+    mem = meminfo()
+    total = mem.get("MemTotal", 0)
+    avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+    used = max(0, total - avail)
+    pct = used * 100 / total if total else 0
+    swap_total, swap_free = mem.get("SwapTotal", 0), mem.get("SwapFree", 0)
+    data = os.environ.get("GATEWAY_DATA_DIR", "/data")
+    try:
+        du = shutil.disk_usage(data if os.path.isdir(data) else "/")
+        disk = f"{fmt(du.used)} / {fmt(du.total)} ({du.used*100/du.total:.0f}%)" if du.total else "?"
+        disk_pct = du.used * 100 / du.total if du.total else 0
+    except OSError:
+        disk, disk_pct = "?", 0
+    try:
+        up = float(read("/proc/uptime").split()[0])
+    except (ValueError, IndexError):
+        up = 0
+    days, rem = divmod(int(up), 86400); hrs, rem = divmod(rem, 3600); mins = rem // 60
+    uptime = f"{days}d {hrs}h {mins}m" if days else f"{hrs}h {mins}m"
+    relay = ""
+    try:
+        with open(os.path.join(data, "state", "public_ssh.json")) as f:
+            doc = json.load(f)
+        if doc.get("host") and doc.get("port"):
+            relay = f"{doc['host']}:{doc['port']}"
+    except (OSError, ValueError):
+        pass
+    quota = ""
+    try:
+        with open(os.path.join(data, "config", "users.json")) as f:
+            entry = (json.load(f).get(user) or {})
+        if entry.get("quota_mb"):
+            home = os.path.join(data, "users", user)
+            used_home = sum(os.path.getsize(os.path.join(dp, fn))
+                            for dp, _, fns in os.walk(home) for fn in fns
+                            if os.path.isfile(os.path.join(dp, fn)))
+            quota = f"{fmt(used_home)} / {entry['quota_mb']} MB"
+    except (OSError, ValueError):
+        pass
+    shell = os.path.basename(os.environ.get("SHELL", "bash"))
+    rows = [
+        f"{g}{user}{r}@{g}{host}{r}",
+        "-" * max(20, len(user) + len(host) + 1),
+        f"{b}OS:{r} {os_name} {platform.machine()}",
+        f"{b}Host:{r} {host}",
+        f"{b}Kernel:{r} {platform.release()}",
+        f"{b}Uptime:{r} {uptime}",
+        f"{b}CPU:{r} {cpu or 'unknown'} ({cores} cores) load {load}",
+        f"{b}Memory:{r} {fmt(used)} / {fmt(total)} ({pct:.0f}%) {g}{bar(pct)}{r}",
+        f"{b}Swap:{r} {fmt(max(0, swap_total-swap_free))} / {fmt(swap_total)}",
+        f"{b}Disk ({data}):{r} {disk} {g}{bar(disk_pct)}{r}",
+        f"{b}Shell:{r} {shell}",
+    ]
+    if quota:
+        rows.append(f"{b}Quota:{r} {quota}")
+    if relay:
+        rows.append(f"{b}Termius:{r} {relay} user {user}")
+    rows.append(f"{d}COMMANDOR VPS STUDIO · gw-neofetch{r}")
+    for i in range(max(len(ART), len(rows))):
+        left = ART[i] if i < len(ART) else " " * 29
+        right = rows[i] if i < len(rows) else ""
+        print(f"{g}{left}{r} {right}")
+
+
+if __name__ == "__main__":
+    main()

@@ -201,11 +201,16 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 - `gwcommon.py` — config, quota helpers, stats, DNS/network info, offline status, admin guards
 - `gwweb.py` — SSH MOTD renderer, landing/status page, hosted admin manager page
 - `gwpanel.py` — sellable panel: accounts/sessions, plans, bot process manager + watchdog, file manager, SSH-VPS provisioning, dedicated-VPS orders, landing/dashboard rendering
+- `gwmonitor.py` — VPS STUDIO Monitor backend (/proc CPU/memory/disk/network/processes, masked cmdlines, kill safety gate)
+- `gw-neofetch` — beast neofetch (instant stdlib: real RAM/CPU/disk bars, relay endpoint, quota; `neofetch` alias points here)
 - `gwrender.py` — dedicated-VPS catalog + Render API client (injectable transport), child create-payload builder, child status/Termius endpoint parsing
 
 ## Panel routes
 
-- Pages: `/` landing + pricing + live status, `/register`, `/login`, `/panel` dashboard, `/admin` admin manager
+- Pages: `/` landing + pricing + live status, `/register`, `/login`,
+  `/panel` COMMANDOR VPS STUDIO (sidebar Terminal / File Explorer /
+  Hosting / Monitor, live graphs + processes, all panel features),
+  `/admin` admin manager
 - Panel API (session cookie + `X-Panel-Request: 1` header on POSTs):
   `POST /panel/api/register|login|logout`, `GET /panel/api/me`,
   `POST /panel/api/login/2fa` (authenticator/recovery code after password),
@@ -213,7 +218,10 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   `POST /panel/api/servers`, `POST /panel/api/servers/<id>/start|stop|restart|delete|settings|ssh-key|ssh-password`,
   `GET /panel/api/servers/<id>/log|files|files/read`,
   `POST /panel/api/servers/<id>/files/write|upload|delete`,
-  `POST /panel/api/vps/buy`, `POST /panel/api/vps/<id>/refresh`
+  `POST /panel/api/vps/buy`, `POST /panel/api/vps/<id>/refresh`,
+  `GET /panel/api/monitor` (Studio Monitor snapshot, auth),
+  `POST /panel/api/monitor/kill` {pid} (own processes only; owner any
+  non-critical; pid1/sshd/gateway refused)
   (dedicated VPS; `GET /panel/api/me` also returns `vps_orders` + catalog);
   admin (owner session or `X-Admin-Token`; cookie mutations need
   `X-Panel-Request: 1`): `GET /admin/panel/users|servers|vps-orders`,

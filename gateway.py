@@ -198,7 +198,7 @@ def sync_linux_users(users: dict, runtime: "GatewayRuntime") -> None:
                     "export HISTFILESIZE=2000\n"
                     "alias ll='ls -alF'\nalias la='ls -A'\nalias l='ls -CF'\n"
                     "alias gw-status='gw-motd'\n"
-                    "alias neofetch='neofetch --ascii_distro debian_small'\n"
+                    "alias neofetch='gw-neofetch'\n"
                     "[ -f \"$HOME/.bash_aliases\" ] && . \"$HOME/.bash_aliases\"\n"
                 )
             os.chown(bashrc, uid, gid)
@@ -207,9 +207,9 @@ def sync_linux_users(users: dict, runtime: "GatewayRuntime") -> None:
             try:
                 with open(bashrc, encoding="utf-8") as f:
                     _rc = f.read()
-                if "debian_small" not in _rc:
+                if "gw-neofetch" not in _rc:
                     with open(bashrc, "a", encoding="utf-8") as f:
-                        f.write("alias neofetch='neofetch --ascii_distro debian_small'\n")
+                        f.write("alias neofetch='gw-neofetch'\n")
             except OSError:
                 pass
         runtime.log(f"user ready: {name} (uid={uid}, home={home}, quota={entry['quota_mb']}MB, "
@@ -1549,6 +1549,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 else:
                     self._html(gwpanel.render_auth_page(path.strip("/")))
                 return
+            if path == "/panel/api/monitor":
+                name = self._panel_user()
+                if not name:
+                    self._json(401, {"ok": False, "error": "login required"})
+                    return
+                self._json(200, runtime.panel.monitor(name))
+                return
             if path == "/panel/api/me":
                 name = self._panel_user()
                 if not name:
@@ -1706,6 +1713,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 name = self._panel_user()
                 if not name:
                     self._json(401, {"ok": False, "error": "login required"})
+                    return
+                if parsed.path == "/panel/api/monitor/kill":
+                    code, obj = panel.kill_process(name, payload)
+                    self._json(code, obj)
                     return
                 if parsed.path == "/panel/api/servers":
                     code, obj = panel.create_server(name, payload)

@@ -1438,6 +1438,79 @@ def main() -> int:
           and "showGeneratedPw" in admin_html4
           and "panelUserList" in admin_html4)
 
+
+    # ---- VPS STUDIO + monitor + beast neofetch ----
+    import subprocess as _sp
+    import gwmonitor as MON
+    snap = MON.monitor_snapshot()
+    check("monitor: snapshot shape system/cpu/memory/disk/network/processes",
+          snap["ok"] and snap["system"]["os"] and snap["cpu"]["cores"] >= 1
+          and snap["memory"]["total_bytes"] > 0
+          and snap["disk"]["total_bytes"] > 0
+          and "down_kbps" in snap["network"]
+          and isinstance(snap["processes"], list))
+    snap2 = MON.monitor_snapshot()
+    check("monitor: second snapshot cpu/network deltas sane",
+          0 <= snap2["cpu"]["percent"] <= 100
+          and snap2["network"]["down_kbps"] >= 0)
+    check("monitor: cmdline masking secrets",
+          "hunter2" not in MON.mask_cmdline("app --password hunter2 --token=abc123")
+          and "rnd_secretvalue" not in MON.mask_cmdline("x rnd_secretvalue123")
+          and "***" in MON.mask_cmdline("app API_KEY=zzz"))
+    check("monitor: proc stat parse with spaces in comm",
+          MON.parse_proc_stat("123 (my proc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22")["pid"] == 123)
+    check("monitor kill: pid1/self refused, unknown 404-ish",
+          MON.kill_allowed(1, "siteowner", True)[0] is False
+          and MON.kill_allowed(os.getpid(), "siteowner", True)[0] is False
+          and vps_panel.kill_process("siteowner", {"pid": 1})[0] == 403
+          and vps_panel.kill_process("siteowner", {"pid": 99999999})[0] == 404
+          and vps_panel.kill_process("siteowner", {})[0] == 400)
+    check("monitor kill: non-owner cannot kill others, owner gate passes own sleep",
+          MON.kill_allowed(os.getppid(), "cust1", False)[0] is False)
+    _sleep = _sp.Popen(["sleep", "30"])
+    try:
+        _code, _obj = vps_panel.kill_process("siteowner", {"pid": _sleep.pid})
+        _sleep.wait(timeout=5)
+        check("monitor kill: owner ends a real process",
+              _code == 200 and _sleep.returncode is not None, f"{_code} {_obj}")
+    finally:
+        if _sleep.poll() is None:
+            _sleep.kill()
+    _msnap = vps_panel.monitor("siteowner")
+    check("monitor: panel monitor includes user + connect",
+          _msnap["user"]["username"] == "siteowner" and "connect" in _msnap)
+    studio = P.render_dashboard()
+    check("studio: shell brand/nav/views/topbar/disconnect",
+          all(x in studio for x in (
+              "COMMANDOR", "VPS STUDIO", "nav-terminal", "nav-files",
+              "nav-hosting", "nav-monitor", "view-terminal", "view-files",
+              "view-hosting", "view-monitor", "Disconnect", "Online",
+              "File Explorer", "Monitor", "Processes", "End process",
+              "graphCpu", "graphMem", "graphNet", "procBody",
+              "/panel/api/monitor", "/panel/api/monitor/kill")))
+    check("studio: existing functionality kept in views",
+          all(x in studio for x in (
+              "Buy dedicated VPS", "My dedicated VPS", "Create server",
+              "My servers", "Two-factor authentication",
+              "Download recovery codes", "termConnect", "consoleCard",
+              "filesCard", "adminLink")))
+    _neo = _sp.run(["python3", "gw-neofetch"], capture_output=True, text=True,
+                   timeout=10, cwd=os.path.dirname(os.path.abspath(__file__)))
+    check("gw-neofetch: beast prints RAM/CPU/disk instantly",
+          _neo.returncode == 0 and "Memory:" in _neo.stdout
+          and "CPU:" in _neo.stdout and "Disk" in _neo.stdout
+          and "COMMANDOR VPS STUDIO" in _neo.stdout, _neo.stdout[:300])
+    _df = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "Dockerfile")).read()
+    check("dockerfile: gwmonitor + gw-neofetch installed",
+          "gwmonitor.py" in _df and "COPY gw-neofetch /usr/local/bin/gw-neofetch" in _df
+          and "chmod 755 /usr/local/bin/gw-neofetch" in _df)
+    _gw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "gateway.py")).read()
+    check("gateway: monitor routes + neofetch alias beast",
+          "/panel/api/monitor" in _gw and "/panel/api/monitor/kill" in _gw
+          and "alias neofetch='gw-neofetch'" in _gw)
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

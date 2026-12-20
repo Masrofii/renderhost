@@ -216,7 +216,7 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
         out.append(f"    Termius: {term.get('note') or 'public endpoint starting…'}")
     out.append(f"    On your tailnet: {conn.get('tailscale')}")
     out.append(f"    Fallback: {conn.get('cloudflared')}")
-    out.append("  Tools preinstalled: neofetch git curl wget nano vim htop zip unzip python3 pip node npm")
+    out.append("  Tools preinstalled: neofetch (gw-neofetch, instant RAM/CPU/disk) git curl wget nano vim htop zip unzip python3 pip node npm")
     out.append("  No apt/sudo (non-root): pip install --user <pkg> · npm install -g --prefix ~/.local <pkg>")
     out.append("  Inside: `gw-status` shows this screen · `df -h /data` · `du -sh ~` · `exit` logs out")
     out.append("")
@@ -351,7 +351,7 @@ def render_html(status: dict) -> str:
       <div class="sub" style="margin-top:12px;line-height:1.7">
         Authentication: SSH password or public key (root disabled). Panel login can add 2FA.<br>
         Every account is isolated in its own home with forwarding disabled.<br>
-        Tools preinstalled: neofetch, git, curl, wget, nano, vim, htop, zip, python3+pip, node+npm.
+        Tools preinstalled: neofetch (gw-neofetch), git, curl, wget, nano, vim, htop, zip, python3+pip, node+npm.
         No apt/sudo inside — use <span class="mono">pip install --user</span> / <span class="mono">npm --prefix ~/.local</span>.
       </div>
       <span class="lbl">Host key fingerprint</span>

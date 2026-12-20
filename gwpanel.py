@@ -30,6 +30,7 @@ import time
 import urllib.parse
 
 import gwcommon as C
+import gwmonitor as M
 import gwrender as R
 
 try:
@@ -613,6 +614,41 @@ class Panel:
                 "vps_disk_choices_gb": list(R.DISK_CHOICES_GB),
                 "vps_auto_provision": R.auto_provision(),
                 "registration_enabled": registration_enabled()}
+
+    # -------------------------------------------------------------- monitor
+    def monitor(self, name: str) -> dict:
+        snap = M.monitor_snapshot()
+        snap["user"] = self.public_user(name)
+        snap["connect"] = C.connect_info(name)
+        return snap
+
+    def kill_process(self, name: str, payload: dict) -> tuple[int, dict]:
+        try:
+            pid = int(payload.get("pid"))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "pid required"}
+        with self.lock:
+            data = self._load()
+            owner = self.is_owner(name, data)
+            own = {self.procs[s["id"]].pid for s in self._user_servers(data, name)
+                   if s["id"] in self.procs and self.procs[s["id"]].poll() is None}
+            # include children of own bot processes
+            allowed, reason, _st = M.kill_allowed(pid, name, owner, own)
+            if not allowed and not owner and own:
+                for proc in M.list_processes(limit=500):
+                    if proc["pid"] == pid and proc["ppid"] in own:
+                        allowed, reason = True, ""
+                        break
+        if not allowed:
+            code = 404 if reason == "process not found" else 403
+            return code, {"ok": False, "error": reason}
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return 404, {"ok": False, "error": "process not found"}
+        except PermissionError:
+            return 403, {"ok": False, "error": "permission denied"}
+        return 200, {"ok": True, "pid": pid, "message": f"sent SIGTERM to {pid}"}
 
     def _owned_server(self, data: dict, name: str, server_id: str) -> dict | None:
         server = data["servers"].get(str(server_id or ""))
@@ -1756,6 +1792,47 @@ text-transform:uppercase;letter-spacing:.8px;display:block;margin-top:12px}
 border-radius:11px;padding:12px;overflow:auto;font-size:12.5px;color:#a5f3fc;max-height:320px}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
 .mono{font-family:Consolas,monospace}a{color:var(--accent)}
+
+/* COMMANDOR VPS STUDIO shell */
+:root{--bg:#090b0a;--panel:#111614;--panel2:#161c19;--line:#1f2e28;--txt:#f8fafc;--muted:#94a39b;--accent:#10b981;--accent2:#22c55e;--ok:#22c55e}
+body{background:#090b0a;padding:0}
+.studio{display:flex;min-height:100vh}
+.sidebar{width:230px;flex:0 0 230px;background:#0d100f;border-right:1px solid var(--line);padding:20px 14px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh;box-sizing:border-box}
+.brand{font-weight:800;letter-spacing:.4px;font-size:17px;line-height:1.35;margin:2px 8px 22px}
+.brand span{color:var(--accent)}
+.navbtn{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:transparent;border:1px solid transparent;color:var(--txt);padding:11px 12px;border-radius:10px;cursor:pointer;font-size:15px;margin-bottom:4px}
+.navbtn:hover{background:var(--panel2)}
+.navbtn.active{background:var(--panel2);border-color:var(--line);color:#fff}
+.navbtn .dot{width:8px;height:8px;border-radius:99px;background:#334155;flex:0 0 8px}
+.navbtn.active .dot{background:var(--accent);box-shadow:0 0 10px rgba(16,185,129,.8)}
+.sidefoot{margin-top:auto;border-top:1px solid var(--line);padding-top:14px}
+.sideuser{font-family:Consolas,monospace;font-size:12.5px;color:var(--muted);margin:0 8px 10px;word-break:break-all}
+.disconnect{width:100%;background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.35);color:#fca5a5;padding:10px;border-radius:10px;cursor:pointer;font-weight:700}
+.main{flex:1;min-width:0;padding:22px 26px 44px;max-width:1440px;margin:0 auto;width:100%;box-sizing:border-box}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:6px}
+.topbar h1{font-size:26px;margin:0}
+.online{display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(34,197,94,.4);color:#86efac;padding:7px 14px;border-radius:99px;font-weight:700;background:rgba(34,197,94,.08)}
+.online i{width:9px;height:9px;border-radius:99px;background:var(--ok);box-shadow:0 0 10px rgba(34,197,94,.9)}
+.view{display:none}.view.active{display:block}
+.card{background:var(--panel);border-color:var(--line);border-radius:14px}
+.btn.pr{background:var(--accent);color:#04120c}
+.statgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin-top:16px}
+.graphgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px}
+.statcard,.graphcard{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;min-width:0}
+.statlabel{font-size:12.5px;color:var(--muted);margin-bottom:7px}
+.statvalue{font-size:17px;font-weight:800;line-height:1.45;word-break:break-word}
+.statsub{font-size:13px;color:var(--muted);margin-top:3px}
+.membar{height:6px;background:#0d110f;border:1px solid var(--line);border-radius:99px;margin-top:10px;overflow:hidden}
+.membar i{display:block;height:100%;background:linear-gradient(90deg,#10b981,#22c55e);width:0%}
+.graphcard canvas{width:100%;height:74px;display:block;margin-top:10px}
+.bigmetric{font-size:21px;font-weight:800}
+table.proc{width:100%;border-collapse:collapse;font-size:13.5px}
+table.proc th{text-align:left;color:var(--muted);font-weight:600;padding:10px 8px;border-bottom:1px solid var(--line)}
+table.proc td{padding:9px 8px;border-bottom:1px solid rgba(31,46,40,.55);font-family:Consolas,monospace;vertical-align:top}
+table.proc tr{cursor:pointer}table.proc tr.sel td{background:rgba(16,185,129,.09)}
+.procwrap{overflow:auto;max-height:520px}
+@media(max-width:1100px){.statgrid{grid-template-columns:repeat(2,1fr)}.graphgrid{grid-template-columns:1fr}}
+@media(max-width:760px){.studio{flex-direction:column}.sidebar{width:100%;flex:none;height:auto;position:static;flex-direction:row;flex-wrap:wrap;align-items:center}.brand{width:100%}.navbtn{width:auto}.sidefoot{margin:0 0 0 auto;border:0;padding:0}.sideuser{display:none}.main{padding:16px 14px 36px}.statgrid{grid-template-columns:1fr}}
 """
 
 
@@ -1794,7 +1871,7 @@ def render_landing_section() -> str:
             f"<div style='margin-top:12px'><a class='btn pr' href='/panel'>Buy {_esc(spec['label'])}</a></div></div>")
     return f"""
 <section class="card" style="margin-bottom:16px">
-  <h1>Your SSH VPS + bot servers, one panel</h1>
+  <h1>COMMANDOR VPS STUDIO</h1><div class="sub" style="font-size:16px;color:var(--txt)">Your SSH VPS + bot servers, one clean studio: Terminal · File Explorer · Hosting · Monitor.</div>
   <div class="sub">Create an account, choose a plan, launch an isolated SSH VPS or a 24/7 bot
   server (Discord / Telegram / Python / Node / Bash / static), then control it from the panel:
   start, stop, live console, file manager and env vars. Or buy a <b>dedicated VPS</b>:
@@ -1921,9 +1998,11 @@ function refresh(){
     $("payInfo").textContent=ME.is_owner?"Owner — unlimited plan, no upgrade needed."
       :(ME.payment_info?("Upgrade: "+ME.payment_info+" — admin activates manually after payment.")
       :"Paid plans are activated manually by the admin after payment.");
+    if($("sideUser"))$("sideUser").textContent=ME.username+"@"+location.hostname;
     render2fa();
     renderVps();
     renderServers();
+    renderTerminal();
   });
 }
 function renderVps(){
@@ -2139,7 +2218,7 @@ function disableSshPassword(id){
 function saveKey(id){api("/panel/api/servers/"+id+"/ssh-key","POST",
   {pubkey:$("key-"+id).value.trim()}).then(function(x){
     msg(x.j.ok?"SSH key updated":(x.j.error||"failed"),x.j.ok);refresh();});}
-function openServer(id){CURRENT=id;$("consoleCard").style.display="block";loadLog();loadFiles("");}
+function openServer(id){CURRENT=id;$("consoleCard").style.display="block";$("filesCard").style.display="block";showView("terminal");loadLog();loadFiles("");}
 function loadLog(){if(!CURRENT)return;api("/panel/api/servers/"+CURRENT+"/log").then(function(x){
   $("console").textContent=(x.j.lines||[]).join("\n")||"(no output yet)";});}
 function loadFiles(path){if(!CURRENT)return;
@@ -2170,6 +2249,116 @@ function uploadFile(input){var f=input.files[0];if(!f)return;
 function delFile(path){if(!confirm("Delete "+path+"?"))return;
   api("/panel/api/servers/"+CURRENT+"/files/delete","POST",{path:path}).then(function(x){
     msg(x.j.ok?"deleted":(x.j.error||"failed"),x.j.ok);loadFiles("");});}
+
+var VIEW="monitor",MON_HIST={cpu:[],mem:[],down:[],up:[]},SEL_PID=null,MON_TIMER=null;
+function showView(name){
+  VIEW=name;
+  ["terminal","files","hosting","monitor"].forEach(function(v){
+    var el=$("view-"+v);if(el)el.classList.toggle("active",v===name);
+    var b=$("nav-"+v);if(b)b.classList.toggle("active",v===name);
+  });
+  var titles={terminal:"Terminal",files:"File Explorer",hosting:"Hosting",monitor:"Monitor"};
+  if($("viewTitle"))$("viewTitle").textContent=titles[name]||name;
+  if(name==="monitor")loadMonitor();
+  if(name==="terminal")renderTerminal();
+}
+function copyText(t,label){
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(t).then(function(){msg((label||"copied")+" ✓",true);},
+      function(){msg("copy failed");});
+  }else msg("copy unavailable");
+}
+function renderTerminal(){
+  var el=$("termConnect");if(!el)return;
+  var html="";
+  (SERVERS||[]).filter(function(x){return x.type==="ssh-vps";}).forEach(function(sv){
+    var t=(sv.connect||{}).termius||{};
+    if(t.host&&t.port){
+      var cmd="ssh -p "+t.port+" "+t.username+"@"+t.host;
+      html+="<div class='card' style='margin-top:0'><h2>"+esc(sv.name)+" · Termius</h2>"+
+        "<pre>Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+
+        "\nAuth: SSH password or key\n\n"+esc(cmd)+"</pre>"+
+        "<div class='row' style='justify-content:flex-start'>"+
+        "<button class='btn pr' onclick=\"copyText('"+esc(t.host)+"','host copied')\">Copy host</button>"+
+        "<button class='btn' onclick=\"copyText('"+esc(String(t.port))+"','port copied')\">Copy port</button>"+
+        "<button class='btn' onclick=\"copyText('"+esc(cmd)+"','ssh command copied')\">Copy ssh command</button></div></div>";
+    }else{
+      html+="<div class='card sub' style='margin-top:0'>"+esc(sv.name)+": public endpoint starting… refresh in a few seconds.</div>";
+    }
+  });
+  (VPS_ORDERS||[]).forEach(function(o){
+    if(o.termius){
+      var cmd="ssh -p "+o.termius.port+" "+o.termius.username+"@"+o.termius.host;
+      html+="<div class='card' style='margin-top:0'><h2>"+esc(o.label||o.plan)+" dedicated · Termius</h2>"+
+        "<pre>Host: "+esc(o.termius.host)+"\nPort: "+esc(o.termius.port)+"\nUsername: "+esc(o.termius.username)+"\n\n"+esc(cmd)+"</pre>"+
+        "<button class='btn pr' onclick=\"copyText('"+esc(cmd)+"','ssh command copied')\">Copy ssh command</button></div>";
+    }
+  });
+  el.innerHTML=html||"<div class='card sub' style='margin-top:0'>No SSH VPS yet — create one in Hosting, then connect here with Termius (host / port / username / password or key). Bot console below.</div>";
+}
+function drawGraph(id,data,color,maxV){
+  var c=$(id);if(!c)return;
+  var dpr=window.devicePixelRatio||1,w=c.clientWidth||300,h=74;
+  c.width=w*dpr;c.height=h*dpr;
+  var x=c.getContext("2d");x.scale(dpr,dpr);x.clearRect(0,0,w,h);
+  if(data.length<2)return;
+  var max=maxV||Math.max.apply(null,data.concat([1]))*1.2;
+  x.beginPath();
+  data.forEach(function(v,i){
+    var px=i/(Math.max(data.length-1,29))*w;
+    var py=h-4-(Math.min(v,max)/max)*(h-10);
+    if(i===0)x.moveTo(px,py);else x.lineTo(px,py);
+  });
+  x.strokeStyle=color;x.lineWidth=1.8;x.stroke();
+  x.lineTo((data.length-1)/Math.max(data.length-1,29)*w,h);x.lineTo(0,h);x.closePath();
+  x.fillStyle=color+"22";x.fill();
+}
+function fmtGB(bytes){return (bytes/1073741824).toFixed(1)+" GB";}
+function loadMonitor(){
+  return api("/panel/api/monitor").then(function(x){
+    if(x.s===401){location.href="/login";return;}
+    if(!x.j.ok)return;
+    var d=x.j;
+    $("monSystem").innerHTML=esc(d.system.os)+"<div class='statsub'>"+esc(d.system.hostname)+" · "+esc(d.system.kernel)+"</div>";
+    $("monCpuCard").innerHTML=esc(d.cpu.model)+"<div class='statsub'>"+esc(d.cpu.cores)+" cores · "+esc(d.cpu.percent)+"%</div>";
+    $("monMem").textContent=fmtGB(d.memory.used_bytes)+" / "+fmtGB(d.memory.total_bytes)+" ("+d.memory.percent+"%)";
+    $("monMemBar").style.width=Math.min(100,d.memory.percent)+"%";
+    $("monDisk").innerHTML=fmtGB(d.disk.used_bytes)+" / "+fmtGB(d.disk.total_bytes)+
+      "<div class='statsub'>"+esc(d.disk.mount)+" · "+esc(d.disk.percent)+"%</div>";
+    $("monUptime").innerHTML=esc(d.uptime)+"<div class='statsub'>load "+esc((d.cpu.load||[]).join(" · "))+"</div>";
+    $("monCpuBig").textContent=d.cpu.percent+"%";
+    $("monMemBig").textContent=fmtGB(d.memory.used_bytes)+" / "+fmtGB(d.memory.total_bytes);
+    $("monNetBig").textContent="down "+d.network.down_kbps+" KB/s  up "+d.network.up_kbps+" KB/s";
+    [["cpu",d.cpu.percent],["mem",d.memory.percent],
+     ["down",d.network.down_kbps],["up",d.network.up_kbps]].forEach(function(kv){
+      MON_HIST[kv[0]].push(kv[1]);if(MON_HIST[kv[0]].length>30)MON_HIST[kv[0]].shift();});
+    drawGraph("graphCpu",MON_HIST.cpu,"#22c55e",100);
+    drawGraph("graphMem",MON_HIST.mem,"#4edea3",100);
+    drawGraph("graphNet",MON_HIST.down,"#38bdf8");
+    var rows="";
+    (d.processes||[]).forEach(function(pr){
+      rows+="<tr data-pid='"+pr.pid+"' class='"+(SEL_PID===pr.pid?"sel":"")+
+        "' onclick='selectPid("+pr.pid+")'><td>"+pr.pid+"</td><td>"+esc(pr.user)+
+        "</td><td>"+pr.cpu_percent+"</td><td>"+pr.mem_percent+"</td><td>"+
+        fmtBytes(pr.rss_bytes)+"</td><td>"+esc(pr.command)+"</td></tr>";
+    });
+    $("procBody").innerHTML=rows||"<tr><td colspan='6'>no processes</td></tr>";
+  }).catch(function(){});
+}
+function selectPid(pid){
+  SEL_PID=pid;
+  document.querySelectorAll("#procBody tr").forEach(function(tr){
+    tr.classList.toggle("sel",+tr.getAttribute("data-pid")===pid);});
+  $("endProcBtn").textContent="End process "+pid;
+}
+function endProcess(){
+  if(!SEL_PID){msg("select a process row first");return;}
+  if(!confirm("End process "+SEL_PID+"? (SIGTERM)"))return;
+  api("/panel/api/monitor/kill","POST",{pid:SEL_PID}).then(function(x){
+    msg(x.j.ok?x.j.message:(x.j.error||"failed"),x.j.ok);
+    if(x.j.ok)SEL_PID=null;
+    loadMonitor();});
+}
 document.addEventListener("DOMContentLoaded",function(){
   refresh();
   $("createForm").addEventListener("submit",function(e){e.preventDefault();
@@ -2190,7 +2379,9 @@ document.addEventListener("DOMContentLoaded",function(){
     $("tplWrap").style.display=$("cType").value==="bot"?"block":"none";});
   $("logout").addEventListener("click",function(){
     api("/panel/api/logout","POST",{}).then(function(){location.href="/";});});
+  showView("monitor");
   setInterval(function(){refresh();if(CURRENT)loadLog();},10000);
+  setInterval(function(){if(VIEW==="monitor")loadMonitor();},2000);
 });
 """
 
@@ -2201,10 +2392,69 @@ def render_dashboard() -> str:
         f"{'Free' if p['price_usd'] == 0 else '$' + str(p['price_usd']) + '/30 days'} · "
         f"{p['servers']} server(s) · {p['quota_mb']} MB</div>" for p in PLANS.values())
     body = f"""
-<div class="row"><div><h1>Panel</h1><div class="sub" id="who">loading…</div>
-<div class="sub" id="usage"></div></div>
-<div class="row"><a class="btn" href="/">Home</a><a class="btn pr" id="adminLink" href="/admin" style="display:none">Admin</a><button class="btn" id="logout">Logout</button></div></div>
+<div class="studio">
+<aside class="sidebar">
+  <div class="brand">COMMANDOR<br><span>VPS STUDIO</span></div>
+  <button class="navbtn" id="nav-terminal" onclick="showView('terminal')"><span class="dot"></span>Terminal</button>
+  <button class="navbtn" id="nav-files" onclick="showView('files')"><span class="dot"></span>File Explorer</button>
+  <button class="navbtn" id="nav-hosting" onclick="showView('hosting')"><span class="dot"></span>Hosting</button>
+  <button class="navbtn active" id="nav-monitor" onclick="showView('monitor')"><span class="dot"></span>Monitor</button>
+  <a class="navbtn" id="adminLink" href="/admin" style="display:none;text-decoration:none"><span class="dot"></span>Admin</a>
+  <a class="navbtn" href="/" style="text-decoration:none"><span class="dot"></span>Home</a>
+  <div class="sidefoot">
+    <div class="sideuser" id="sideUser">user@host</div>
+    <button class="disconnect" id="logout">Disconnect</button>
+  </div>
+</aside>
+<main class="main">
+<div class="topbar"><h1 id="viewTitle">Monitor</h1><span class="online"><i></i>Online</span></div>
+<div class="sub" id="who">loading…</div>
+<div class="sub" id="usage"></div>
 <div id="msg" class="msg"></div>
+
+<section class="view active" id="view-monitor">
+  <div class="statgrid">
+    <div class="statcard"><div class="statlabel">System</div><div class="statvalue" id="monSystem">…</div></div>
+    <div class="statcard"><div class="statlabel">CPU</div><div class="statvalue" id="monCpuCard">…</div></div>
+    <div class="statcard"><div class="statlabel">Memory</div><div class="statvalue" id="monMem">…</div><div class="membar"><i id="monMemBar"></i></div></div>
+    <div class="statcard"><div class="statlabel">Disk</div><div class="statvalue" id="monDisk">…</div></div>
+    <div class="statcard"><div class="statlabel">Uptime / Load</div><div class="statvalue" id="monUptime">…</div></div>
+  </div>
+  <div class="graphgrid">
+    <div class="graphcard"><div class="statlabel">CPU usage</div><div class="bigmetric" id="monCpuBig">…</div><canvas id="graphCpu"></canvas></div>
+    <div class="graphcard"><div class="statlabel">Memory usage</div><div class="bigmetric" id="monMemBig">…</div><canvas id="graphMem"></canvas></div>
+    <div class="graphcard"><div class="statlabel">Network (down + up)</div><div class="bigmetric" id="monNetBig">…</div><canvas id="graphNet"></canvas></div>
+  </div>
+  <div class="card"><div class="row"><h2 style="margin:0">Processes</h2>
+  <button class="btn danger" id="endProcBtn" onclick="endProcess()">End process</button></div>
+  <div class="sub">Live from /proc, sorted by CPU. Select a row, then End process.
+  Normal users can end only their own processes; owner can end any non-critical process.</div>
+  <div class="procwrap"><table class="proc"><thead><tr>
+  <th>PID</th><th>User</th><th>CPU %</th><th>Mem %</th><th>RAM</th><th>Command</th>
+  </tr></thead><tbody id="procBody"><tr><td colspan="6">loading…</td></tr></tbody></table></div></div>
+</section>
+
+<section class="view" id="view-terminal">
+  <div class="grid" id="termConnect" style="margin-top:16px"></div>
+  <div class="card" id="consoleCard" style="display:none"><h2>Bot console</h2>
+  <pre id="console">(select a bot server in Hosting → Console &amp; files)</pre>
+  <button class="btn" onclick="loadLog()">Refresh log</button>
+  <div class="sub" style="margin-top:8px">Live bot output. Start/stop/restart and startup command/env vars are in Hosting.</div></div>
+</section>
+
+<section class="view" id="view-files">
+  <div class="card" id="filesCard" style="display:none"><h2>File Explorer</h2>
+  <div id="files"></div>
+  <label>File path</label><input class="inp mono" id="filePath" placeholder="main.py">
+  <label>Content</label><textarea class="inp mono" id="fileContent" style="min-height:180px"></textarea>
+  <div class="row" style="justify-content:flex-start;margin-top:10px">
+  <button class="btn pr" onclick="writeFile()">Save file</button>
+  <label class="btn" style="margin:0;text-transform:none;letter-spacing:0">Upload ≤1MB
+  <input type="file" style="display:none" onchange="uploadFile(this)"></label></div></div>
+  <div class="card sub" id="filesHint">Pick a bot server in Hosting → Console &amp; files, then edit its files here.</div>
+</section>
+
+<section class="view" id="view-hosting">
 <div class="card" id="vpsBuyCard"><h2>Buy dedicated VPS — your own instance</h2>
 <div class="sub">Choose specs and buy: a brand-new dedicated instance is created for you with its
 own disk, SSH user (password or key) and Termius host/port. Max 1 dedicated VPS per customer.
@@ -2276,15 +2526,11 @@ Generate a password for me (shown once)</label>
 </div></div>
 <h2 style="margin-top:20px">My servers</h2>
 <div id="servers"></div>
-<div class="card" id="consoleCard" style="display:none"><h2>Console</h2>
-<pre id="console">(select a bot server)</pre>
-<button class="btn" onclick="loadLog()">Refresh log</button>
-<h2 style="margin-top:18px">Files</h2><div id="files"></div>
-<label>File path</label><input class="inp mono" id="filePath" placeholder="main.py">
-<label>Content</label><textarea class="inp mono" id="fileContent" style="min-height:180px"></textarea>
-<div class="row" style="justify-content:flex-start;margin-top:10px">
-<button class="btn pr" onclick="writeFile()">Save file</button>
-<label class="btn" style="margin:0;text-transform:none;letter-spacing:0">Upload ≤1MB
-<input type="file" style="display:none" onchange="uploadFile(this)"></label></div></div>
+</section>
+</main>
+</div>
 <script>{DASHBOARD_JS}</script>"""
-    return _page("Panel · SSH VPS + bots", body)
+    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>COMMANDOR VPS STUDIO</title>"
+            f"<style>{PANEL_CSS}</style></head><body>{body}</body></html>")
