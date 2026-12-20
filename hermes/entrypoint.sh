@@ -73,8 +73,14 @@ else
   MODEL="${HERMES_MODEL:-anthropic/claude-sonnet-4}"
   PROVIDER="${HERMES_PROVIDER:-openrouter}"
 fi
+# Own-model speed: server ctx is 4096, but Hermes refuses declared context
+# <64000, so declare 64000 (minimum) and compress very early (5% = 3200
+# tokens) to keep prompts inside the real 4096 window. Override via
+# HERMES_CONTEXT_LENGTH / HERMES_COMPRESSION_THRESHOLD in Render env.
 DATA="$DATA" MODEL="$MODEL" PROVIDER="$PROVIDER" \
-BASE_URL="${HERMES_MODEL_BASE_URL:-}" python3 - <<'PYEOF'
+BASE_URL="${HERMES_MODEL_BASE_URL:-}" \
+CTX_LEN="${HERMES_CONTEXT_LENGTH:-64000}" \
+COMP_THRESHOLD="${HERMES_COMPRESSION_THRESHOLD:-0.05}" python3 - <<'PYEOF'
 import os, pathlib, re
 data = pathlib.Path(os.environ["DATA"]); cfg = data / "config.yaml"
 model, provider, base = os.environ["MODEL"], os.environ["PROVIDER"], os.environ["BASE_URL"]
@@ -86,11 +92,12 @@ for line in lines:
     if in_model and re.match(r"^\S", line):
         in_model = False
     if in_model:
-        m = re.match(r"^(\s+)(provider|default|base_url):", line)
+        m = re.match(r"^(\s+)(provider|default|base_url|context_length):", line)
         if m:
             key = m.group(2); seen.add(key)
             val = {"provider": provider, "default": f'"{model}"',
-                   "base_url": f'"{base}"'}[key]
+                   "base_url": f'"{base}"',
+                   "context_length": os.environ.get("CTX_LEN", "64000")}[key]
             if key == "base_url" and not base:
                 continue
             out.append(f"{m.group(1)}{key}: {val}"); continue
@@ -99,6 +106,7 @@ if not any(re.match(r"^model:\s*$", l) for l in out):
     out += ["model:", f"  provider: {provider}", f'  default: "{model}"']
     seen = {"provider", "default"}
     if base: out.append(f'  base_url: "{base}"')
+    if base: out.append(f"  context_length: {os.environ.get('CTX_LEN','64000')}")
 else:
     # insert missing keys right after the model: line
     idx = next(i for i, l in enumerate(out) if re.match(r"^model:\s*$", l))
@@ -106,7 +114,28 @@ else:
     if "provider" not in seen: add.append(f"  provider: {provider}")
     if "default" not in seen: add.append(f'  default: "{model}"')
     if base and "base_url" not in seen: add.append(f'  base_url: "{base}"')
+    if base and "context_length" not in seen:
+        add.append(f"  context_length: {os.environ.get('CTX_LEN','64000')}")
     out[idx+1:idx+1] = add
+if base:
+    thr = os.environ.get("COMP_THRESHOLD", "0.05")
+    if any(re.match(r"^compression:\s*$", l) for l in out):
+        out2, in_c, seen_t = [], False, False
+        for line in out:
+            if re.match(r"^compression:\s*$", line): in_c = True
+            elif in_c and re.match(r"^\S", line): in_c = False
+            if in_c and re.match(r"^\s+threshold:", line):
+                out2.append(f"  threshold: {thr}"); seen_t = True; continue
+            out2.append(line)
+            if in_c and re.match(r"^compression:\s*$", line) and not seen_t:
+                pass
+        if not seen_t:
+            idx = next(i for i, l in enumerate(out2) if re.match(r"^compression:\s*$", l))
+            out2[idx+1:idx+1] = [f"  threshold: {thr}"]
+        out = out2
+    else:
+        out += ["compression:", "  enabled: true", f"  threshold: {thr}",
+                "  target_ratio: 0.20", "  protect_last_n: 10"]
 cfg.write_text("\n".join(out) + "\n")
 print(f"Synced config.yaml model block (provider={provider} model={model})")
 PYEOF

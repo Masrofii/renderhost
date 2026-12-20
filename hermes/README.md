@@ -40,3 +40,13 @@ Set in Render env: HERMES_MODEL_BASE_URL=https://qwen-uncensored.onrender.com/v1
 HERMES_MODEL=qwen-uncensored, OPENAI_API_KEY=<model MODEL_API_KEY>.
 Config model block syncs from env every boot (rest of config.yaml preserved),
 so switching to deepseek-uncensored + its URL needs only env change + redeploy.
+
+## Own-model speed config
+Model services now run ctx 4096 for CPU speed. Hermes refuses declared
+context <64000, so entrypoint syncs model.context_length=64000 (minimum)
++ compression.threshold=0.05 (compress at ~3200 tokens, inside the real
+4096 window), target_ratio 0.20, protect_last_n 10. Override:
+HERMES_CONTEXT_LENGTH / HERMES_COMPRESSION_THRESHOLD in Render env.
+⚠️ Hermes system prompt + tools can approach/exceed 4096 tokens; if tool
+calls truncate, raise qwen CTX_SIZE to 8192 (slower prompt processing)
+and HERMES_COMPRESSION_THRESHOLD to 0.10.

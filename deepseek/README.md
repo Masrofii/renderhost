@@ -19,3 +19,19 @@ vs ~3-8 for 32B Q6. Quality tradeoff: 14B reasoning < 32B, still strong.
 Old 32B file stays on the 100GB disk (not auto-deleted); remove manually
 in Render shell if desired. Env overrides: CTX_SIZE/PARALLEL/THREADS/
 BATCH_SIZE/UBATCH_SIZE/MODEL_API_KEY.
+
+## Max Render-CPU speed (8B, 2026-12-21)
+Now `mradermacher/DeepSeek-R1-Distill-Llama-8B-Abliterated-GGUF` /
+`DeepSeek-R1-Distill-Llama-8B-Abliterated.Q4_K_M.gguf`
+(4,920,737,344 B, HF-API verified).
+Args: ctx 4096, parallel 1, threads 12 + threads-batch 12, batch 2048/
+ubatch 1024, flash-attn, KV q8_0, mlock + no-mmap, cache-reuse 256
+(capability-guarded). Speculative OFF: no verified small abliterated
+Llama-tokenizer draft; opt in via DRAFT_MODEL_PATH on disk.
+R1 distill always reasons in <think>: wall-clock replies slower than
+Qwen even at same tok/s. Cap with REASONING_BUDGET env if build supports
+--reasoning-budget, or per-request chat_template_kwargs. Hermes brain
+stays Qwen for speed; DeepSeek is the reasoning option.
+Honest expectation: ~20-35 tok/s generation on 12 cores.
+Quality tradeoff: 8B < 14B < 32B. Revert via Render env MODEL_REPO/
+MODEL_FILE/MODEL_SIZE_BYTES (0 skips check) or MODEL_URL, no code.
