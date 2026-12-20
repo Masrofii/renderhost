@@ -1701,6 +1701,85 @@ def main() -> int:
     shutil.rmtree(_cg2, ignore_errors=True)
     shutil.rmtree(_empty_cg, ignore_errors=True)
 
+    # ---- final polish pass: toasts, monitor, hosting, admin, backend ----
+    import re as _re
+    check("polish: gwui toast/copy/busy helpers + css components",
+          all(x in UI.UI_JS for x in ("gwToast", "gwCopy", "gwConfirm", "gwBusy"))
+          and all(x in UI.CSS for x in (".gw-toast", ".spinner", ".skeleton",
+                  ".empty-state", ".badge", ".usage-bar", ".field-error"))
+          and "gwToast" in UI.footer())
+    _land = gwweb.render_html(status)
+    _adm = gwweb.render_admin(status)
+    _dash = P.render_dashboard()
+    _auth = P.render_auth_page("login")
+    check("polish: landing ctas/copy/inline validation, no alerts",
+          all(x in _land for x in ("Create free account", "Copy Termius settings",
+              "suNameErr", "suKeyErr", "suQuotaErr", "gwCopy"))
+          and "alert(" not in _land and "alert(" not in _adm
+          and "alert(" not in _dash and "alert(" not in _auth)
+    check("polish: admin summary cards + search/filter + empty states",
+          all(x in _adm for x in ("sumUsers", "sumOrders", "sumRevenue", "sumBots",
+              "pSearch", "pFilter", "vpsSearch", "vpsFilter", "uSearch",
+              "updateSummary", "applyTableFilter", "adminRefresh"))
+          and '<form class="frm" id="fForm"' in _adm)
+    check("polish: panel monitor search/sort/pause/retry + graph labels",
+          all(x in _dash for x in ("procSearch", "sortProcesses", "document.hidden",
+              "visibilitychange", "monError", "Retry monitor", "graphCpuMeta",
+              "monAlloc")))
+    check("polish: panel terminal steps/copy-all/relay refresh/console toggle",
+          all(x in _dash for x in ("Copy all connection details", "Refresh relay",
+              "consoleAutoScroll", "clearConsole", "Termius")))
+    check("polish: hosting usage bars/expiry/timeline/buy summary/empty states",
+          all(x in _dash for x in ("usageBars", "expiryText", "vpsTimeline",
+              "vpsBuySummary", "Order summary", "No dedicated VPS yet",
+              "No servers yet", "withBusy", "gwToast", "gwCopy", "gwBusy")))
+    check("polish: auth inline validation ids",
+          all(x in _auth for x in ("usernameErr", "passwordErr", "twofaErr",
+              "authBtn", "twofaBtn")))
+    check("polish: no duplicate ids on any page",
+          all(len(_re.findall(r'\bid="([^"]+)"', h))
+              == len(set(_re.findall(r'\bid="([^"]+)"', h)))
+              for h in (_land, _adm, _dash, _auth,
+                        P.render_auth_page("register"))))
+    check("polish: monitor masking + counter reset/wrap + limits",
+          "hunter2" not in MON.mask_cmdline(
+              "app --password hunter2 --token=hunter2 API_KEY=hunter2 Bearer hunter2")
+          and MON._counter_delta(5, 10) == (0, True)
+          and MON._counter_delta(3, 2 ** 32 - 2) == (5, False)
+          and len(MON.list_processes(limit=9999)) <= 500
+          and MON.list_processes(limit=0) == [])
+    _snap = MON.monitor_snapshot()
+    check("polish: monitor snapshot additive fields",
+          bool(_snap.get("timestamp"))
+          and _snap["memory_percent"] == _snap["memory"]["percent"]
+          and "disk_percent" in _snap and "process_count" in _snap
+          and "load1" in _snap["cpu"])
+    check("polish: gwcommon helpers quota/health/masking",
+          C.parse_cpuset("0-999999999") is None
+          and C.quota_bar(50) == "█" * 10 + "░" * 10
+          and C.health_summary({"ok": True})["label"] == "online"
+          and "hunter2" not in C.mask_secret_text("x --secret hunter2"))
+    check("polish: gwrender catalog/prices/friendly errors/status labels",
+          R.validate_catalog() == []
+          and R.format_price(1750, "30d") == "$1,750/30d"
+          and "rnd_x12345678" not in R.friendly_render_error(
+              401, "bad rnd_x12345678", "rnd_x12345678")
+          and R.order_status_label({"status": "live",
+              "expires_at": 12 * 86400}, now=0) == "Live · Expires in 12d")
+    try:
+        R.build_create_payload({"id": "x1", "user": "buyer1",
+            "ssh_username": "buyer1", "plan": "nope", "disk_gb": 5,
+            "pubkeys": [], "password_hash": ""})
+        _bad_plan_raises = False
+    except R.RenderError:
+        _bad_plan_raises = True
+    check("polish: gwrender rejects unknown plan payload", _bad_plan_raises)
+    _readme = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "README.md")).read()
+    check("polish: README final selling/termius/owner/costs/troubleshooting",
+          all(x in _readme for x in ("COMMANDOR VPS STUDIO", "PANEL_PAYMENT_INFO",
+              "VPS_AUTO_PROVISION", "PINGGY_TOKEN", "Termius", "Troubleshooting")))
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

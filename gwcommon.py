@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -617,9 +618,187 @@ def remove_signup_request(name: str) -> bool:
 
 def quota_for_user(username: str) -> int:
     users = read_users_file()
-    if username in users:
-        return int(users[username]["quota_mb"])
+    entry = users.get(username) if isinstance(users, dict) else None
+    if isinstance(entry, dict):
+        try:
+            return max(1, int(entry.get("quota_mb") or default_quota_mb()))
+        except (TypeError, ValueError):
+            pass
     return default_quota_mb()
+
+
+# --------------------------------------------------------------------------- display / errors
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)([\"']?[A-Za-z0-9_-]*(?:token|secret|passwd|password|pwd|"
+    r"api[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|credential|"
+    r"cookie|session)[A-Za-z0-9_-]*[\"']?\s*[:=]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|\S+)")
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)(--?(?:token|api[_-]?key|secret|password|passwd|pwd|authkey|"
+    r"auth[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    r"private[_-]?key|cookie|credential)\b(?:\s*[:=]\s*|\s+))"
+    r"(\"[^\"]*\"|'[^']*'|\S+)")
+_SECRET_WORD_RE = re.compile(
+    r"(?i)\b(token|api[_-]?key|secret|password|passwd|authkey|cookie)"
+    r"(\s*[:=]\s*|\s+)(\"[^\"]*\"|'[^']*'|\S+)")
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:rnd_|tskey-(?:api|auth|client)-|sk-(?:proj-)?|ghp_|gho_|ghu_|"
+    r"ghs_|ghr_|github_pat_|glpat-|xox[baprs]-|AKIA|AIza)[A-Za-z0-9_\-]{8,}\b")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_LONG_HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])")
+_LONG_B64_RE = re.compile(
+    r"(?<![A-Za-z0-9_+/=.\-])[A-Za-z0-9+/=_-]{40,}(?![A-Za-z0-9_+/=.\-])")
+_URL_CRED_RE = re.compile(r"(://[^/\s:@]+:)[^@\s]+(@)")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{4,}")
+_PINGGY_TOKEN_RE = re.compile(r"\b[^\s@+]{4,}(\+tcp@(?:pro|free)\.pinggy\.io)\b")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def mask_secret_text(text, limit: int | None = None) -> str:
+    """Mask secret-looking values in cmdlines / error text before display.
+
+    Covers ``--token=x``, ``--token x``, ``API_KEY=x``, JSON-style
+    ``"api_key": "x"``, ``Authorization: Bearer x``, URL credentials,
+    known token prefixes, JWTs, and long hex/base64 blobs. Ordinary words,
+    paths and short ids are left alone. This is display masking only --
+    never a substitute for not putting secrets in argv in the first place.
+    """
+    s = _CONTROL_RE.sub(" ", str(text or ""))
+    s = _URL_CRED_RE.sub(r"\1***\2", s)
+    s = _PINGGY_TOKEN_RE.sub(r"***\1", s)
+    s = _AUTH_SCHEME_RE.sub(lambda m: m.group(1) + " ***", s)
+    s = _SECRET_ASSIGN_RE.sub(lambda m: m.group(1) + "***", s)
+    s = _SECRET_FLAG_RE.sub(lambda m: m.group(1) + "***", s)
+    s = _SECRET_WORD_RE.sub(lambda m: m.group(1) + m.group(2) + "***", s)
+    s = _KNOWN_TOKEN_RE.sub("***", s)
+    s = _JWT_RE.sub("***", s)
+    s = _LONG_HEX_RE.sub("***", s)
+
+    def _b64(m: re.Match) -> str:
+        tok = m.group(0)
+        # A long blob is only treated as a token when it mixes cases and
+        # digits (or carries base64 padding/symbols); plain long words,
+        # hostnames and identifiers survive.
+        mixed = (any(c.isdigit() for c in tok) and any(c.islower() for c in tok)
+                 and any(c.isupper() for c in tok))
+        return "***" if mixed or any(c in tok for c in "+/=") else tok
+
+    s = _LONG_B64_RE.sub(_b64, s)
+    if limit is not None:
+        try:
+            s = s[:max(0, int(limit))]
+        except (TypeError, ValueError):
+            pass
+    return s
+
+
+def friendly_error(exc_or_text, fallback: str = "something went wrong; please try again") -> str:
+    """Short, secret-free, user-facing error text (never a traceback)."""
+    if isinstance(exc_or_text, PermissionError):
+        return "permission denied for that action"
+    if isinstance(exc_or_text, FileNotFoundError):
+        return "that item was not found (it may have been removed)"
+    if isinstance(exc_or_text, (TimeoutError, ConnectionError)):
+        return "the service did not respond in time; please try again"
+    text = mask_secret_text(str(exc_or_text or "")).strip()
+    # Drop noisy exception-class prefixes ("ValueError: ...") for display.
+    text = re.sub(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):\s*", "", text)
+    text = " ".join(text.split())
+    if not text or text.lower() in ("none", "error"):
+        return fallback
+    return text[:240]
+
+
+def quota_bar(percent, width: int = 20) -> str:
+    """Fixed-width usage bar; percent is clamped, width is honoured."""
+    try:
+        width = max(1, min(60, int(width)))
+    except (TypeError, ValueError):
+        width = 20
+    try:
+        pct = float(percent)
+    except (TypeError, ValueError):
+        pct = 0.0
+    if not math.isfinite(pct):
+        pct = 0.0
+    filled = max(0, min(width, round(max(0.0, min(100.0, pct)) / 100 * width)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def plan_line(allocated: dict | None) -> str:
+    """One-line allocated-plan summary for MOTD/neofetch/panel reuse."""
+    a = allocated if isinstance(allocated, dict) else {}
+    cores = a.get("cpu_cores") or "?"
+    ram = format_bytes(a.get("ram_total_bytes") or 0)
+    disk = format_bytes(a.get("disk_total_bytes") or 0)
+    label = "host shared" if a.get("shared_host") else "allocated"
+    name = str(a.get("plan_name") or "").strip()
+    head = f"Plan: {name} · " if name else "Plan: "
+    return f"{head}{cores} CPU · {ram} RAM · {disk} disk ({label})"
+
+
+def termius_steps(connect: dict | None, username: str = "user") -> list[str]:
+    """Clear Termius steps from a connect_info() dict (MOTD/panel reuse)."""
+    term = ((connect or {}).get("termius") or {}) if isinstance(connect, dict) else {}
+    user = str(term.get("username") or username or "user")
+    host, port = term.get("host"), term.get("port")
+    if host and isinstance(port, int) and not isinstance(port, bool) \
+            and 1 <= port <= 65535:
+        return [
+            "Termius: New Host, then set:",
+            f"  Host: {host}",
+            f"  Port: {port}",
+            f"  Username: {user}",
+            "  Auth: SSH password or key, then Connect",
+            "  Note: the free relay host/port can change on reconnect; "
+            "copy the current values from the panel.",
+        ]
+    return [
+        "Termius: public endpoint starting… refresh the panel in a few "
+        "seconds and copy the current Host/Port.",
+        f"  Username: {user}",
+        "  Auth: SSH password or key",
+    ]
+
+
+def health_summary(health: dict | None) -> dict:
+    """Consistent health label/counts from a health dict (additive helper).
+
+    ``ok`` in the payload wins when present; otherwise the label is derived
+    from component aliveness so MOTD/panel/health never disagree."""
+    h = health if isinstance(health, dict) else {}
+    comps = h.get("components") if isinstance(h.get("components"), dict) else {}
+    alive, down = [], []
+    for name, comp in sorted(comps.items()):
+        if isinstance(comp, dict) and comp.get("alive"):
+            alive.append(str(name))
+        elif isinstance(comp, dict) and comp.get("enabled", True):
+            down.append(str(name))
+    if not h:
+        label, ok = "starting", False
+    elif h.get("ok") is True:
+        label, ok = "online", True
+    elif h.get("ok") is False:
+        label, ok = "degraded", False
+    elif comps and not down:
+        label, ok = "online", True
+    elif comps:
+        label, ok = "degraded", False
+    else:
+        label, ok = "starting", False
+    return {"label": label, "ok": ok, "components_total": len(comps),
+            "components_alive": alive, "components_down": down}
+
+
+def status_label(value) -> str:
+    """Human label for a health dict / status string / bool."""
+    if isinstance(value, dict):
+        return health_summary(value)["label"]
+    if isinstance(value, bool):
+        return "online" if value else "degraded"
+    text = str(value or "").strip().lower().replace("_", " ")
+    return text or "starting"
 
 
 # --------------------------------------------------------------------------- usage / quota
@@ -702,7 +881,7 @@ def list_processes(proc: str = "/proc") -> list[dict]:
             out.append({
                 "pid": int(pid),
                 "comm": name,
-                "cmdline": cmdline[:160] or name,
+                "cmdline": mask_secret_text(cmdline, limit=160) or name,
                 "state": state,
                 "ppid": ppid,
                 "uid": uid,
@@ -1052,6 +1231,8 @@ def format_bytes(n) -> str:
         n = float(n)
     except (TypeError, ValueError):
         n = 0.0
+    if not math.isfinite(n) or n < 0:
+        n = 0.0
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if abs(n) < 1024.0 or unit == "TB":
             if unit == "B":
@@ -1063,8 +1244,9 @@ def format_bytes(n) -> str:
 
 def format_duration(seconds) -> str:
     try:
-        seconds = int(max(0, float(seconds)))
-    except (TypeError, ValueError):
+        raw = float(seconds)
+        seconds = int(max(0, raw)) if math.isfinite(raw) else 0
+    except (TypeError, ValueError, OverflowError):
         seconds = 0
     days, rem = divmod(seconds, 86400)
     hours, rem = divmod(rem, 3600)
@@ -1106,9 +1288,11 @@ def parse_cpu_max(text: str) -> float | None:
         period = float(parts[1]) if len(parts) > 1 else 100000.0
     except ValueError:
         return None
-    if quota <= 0 or period <= 0:
+    if not (math.isfinite(quota) and math.isfinite(period)) \
+            or quota <= 0 or period <= 0:
         return None
-    return quota / period
+    cores = quota / period
+    return cores if math.isfinite(cores) and cores <= 100000 else None
 
 
 def parse_cpuset(text: str) -> int | None:
@@ -1122,12 +1306,15 @@ def parse_cpuset(text: str) -> int | None:
             if "-" in chunk:
                 lo, hi = chunk.split("-", 1)
                 lo, hi = int(lo), int(hi)
-                if hi < lo:
+                if lo < 0 or hi < lo or hi - lo > 100000:
                     return None
                 total += hi - lo + 1
             else:
-                int(chunk)
+                if int(chunk) < 0:
+                    return None
                 total += 1
+            if total > 100000:
+                return None
         except ValueError:
             return None
     return total or None
@@ -1139,8 +1326,11 @@ def parse_memory_limit(text: str) -> int | None:
     if not raw or raw[0].lower() == "max":
         return None
     try:
-        value = int(float(raw[0]))
-    except ValueError:
+        parsed = float(raw[0])
+        if not math.isfinite(parsed):
+            return None
+        value = int(parsed)
+    except (ValueError, OverflowError):
         return None
     if value <= 0 or value >= _CGROUP_UNLIMITED:
         return None
@@ -1235,13 +1425,29 @@ def cgroup_cpu_usage_usec(root: str | None = None) -> int | None:
 def _env_float(env: dict, key: str, hi: float) -> float | None:
     try:
         value = float(str(env.get(key) or "").strip())
-    except ValueError:
+    except (ValueError, AttributeError):
         return None
-    return value if 0 < value <= hi else None
+    return value if math.isfinite(value) and 0 < value <= hi else None
 
 
 def _num(value: float):
-    return int(value) if float(value) == int(value) else round(float(value), 2)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(value):
+        return 0
+    return int(value) if value == int(value) else round(value, 2)
+
+
+def _safe_nonneg_int(value) -> int:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(parsed) or parsed <= 0:
+        return 0
+    return int(parsed)
 
 
 def allocated_specs(env: dict | None = None,
@@ -1258,10 +1464,24 @@ def allocated_specs(env: dict | None = None,
     so callers can label host fallbacks 'host shared' instead of passing
     the shared box off as the customer's VPS."""
     env = os.environ if env is None else env
+    if not hasattr(env, "get"):  # os.environ is a Mapping, not a dict
+        env = {}
     if cgroup_root is None:
         cgroup_root = str(env.get("GW_CGROUP_ROOT") or "/sys/fs/cgroup")
     if host_cores is None:
         host_cores = os.cpu_count() or 1
+    try:
+        host_cores = float(host_cores)
+    except (TypeError, ValueError):
+        host_cores = float(os.cpu_count() or 1)
+    if not math.isfinite(host_cores) or host_cores <= 0:
+        host_cores = float(os.cpu_count() or 1)
+    host_mem_total = _safe_nonneg_int(host_mem_total) \
+        if host_mem_total is not None else None
+    host_mem_used = _safe_nonneg_int(host_mem_used) \
+        if host_mem_used is not None else None
+    disk_total = _safe_nonneg_int(disk_total) if disk_total is not None else None
+    disk_used = _safe_nonneg_int(disk_used) if disk_used is not None else None
     if host_mem_total is None or host_mem_used is None:
         mem = _meminfo()
         if host_mem_total is None:
@@ -1271,7 +1491,8 @@ def allocated_specs(env: dict | None = None,
             host_mem_used = max(0, host_mem_total - avail)
     cg = _cgroup_limits(cgroup_root)
 
-    plan_name = str(env.get("VPS_PLAN_NAME") or "").strip()[:60]
+    plan_name = _CONTROL_RE.sub(
+        " ", str(env.get("VPS_PLAN_NAME") or "")).strip()[:60]
     env_cores = _env_float(env, "VPS_CPU_CORES", 1024)
     env_ram_mb = _env_float(env, "VPS_RAM_MB", 16 * 1024 * 1024)
     env_disk_gb = _env_float(env, "VPS_DISK_GB", 1024 * 1024)
@@ -1651,24 +1872,41 @@ def collect_status_offline(username: str | None = None) -> dict:
     users = merged_users_config() if os.environ.get("GATEWAY_USERS") else read_users_file()
     if not users and os.path.isfile(users_config_path()):
         users = read_users_file()
+    if not isinstance(users, dict):
+        users = {}
     health = read_json(health_file(), {}) or {}
+    if not isinstance(health, dict):
+        health = {}
     usage_doc = read_json(usage_file(), {}) or {}
+    if not isinstance(usage_doc, dict):
+        usage_doc = {}
     usage_map = usage_doc.get("users", {}) if isinstance(usage_doc.get("users"), dict) else {}
     net = read_net_cache()
     resources = collect_resources()
     user_stats = []
-    for name, entry in users.items():
+    for name, entry in sorted(users.items()):
+        if not valid_username(name):
+            continue
+        if not isinstance(entry, dict):
+            entry = {}
         home = user_home(name)
-        quota_mb = int(entry.get("quota_mb", default_quota_mb()))
+        try:
+            quota_mb = max(1, int(entry.get("quota_mb") or default_quota_mb()))
+        except (TypeError, ValueError):
+            quota_mb = default_quota_mb()
         quota_bytes = quota_mb * 1024 * 1024
         used = None
         cached = usage_map.get(name)
-        if isinstance(cached, dict) and isinstance(cached.get("used_bytes"), int):
+        if isinstance(cached, dict) \
+                and isinstance(cached.get("used_bytes"), int) \
+                and not isinstance(cached.get("used_bytes"), bool) \
+                and cached["used_bytes"] >= 0:
             used = cached["used_bytes"]
-            if cached.get("quota_mb") == quota_mb:
-                pass
         if used is None:
-            used = directory_usage(home)
+            try:
+                used = directory_usage(home)
+            except OSError:
+                used = 0
         pct = round(used * 100.0 / quota_bytes, 1) if quota_bytes else 0.0
         user_stats.append({
             "name": name,
@@ -1677,9 +1915,13 @@ def collect_status_offline(username: str | None = None) -> dict:
             "quota_bytes": quota_bytes,
             "used_bytes": used,
             "percent": pct,
+            "quota_bar": quota_bar(pct),
             "over_quota": used > quota_bytes,
         })
     health.setdefault("interval_sec", health_interval_sec())
+    summary = health_summary(health)
+    health.setdefault("label", summary["label"])
+    connect = connect_info(username or "user")
     return {
         "gateway": {
             "version": VERSION,
@@ -1693,8 +1935,12 @@ def collect_status_offline(username: str | None = None) -> dict:
         "resources": resources,
         "users": user_stats,
         "relay": {"tsnet": tsnet_address(), "tailscale": tailscale_address(),
-                  "public_ssh": public_ssh_address(), "connect": connect_info(username or "user")},
+                  "public_ssh": public_ssh_address(), "connect": connect},
         "health": health,
+        "health_summary": summary,
+        "status_label": summary["label"],
+        "plan_line": plan_line(resources.get("allocated")),
+        "termius_steps": termius_steps(connect, username or "user"),
         "host_key_fingerprint": health.get("host_key_fingerprint") or read_pid_fingerprint(),
         "current_user": username,
     }

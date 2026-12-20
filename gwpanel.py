@@ -1773,6 +1773,61 @@ class Panel:
 # --------------------------------------------------------------------------- HTML
 PANEL_CSS = gwui.CSS  # shared COMMANDOR VPS STUDIO design system (gwui.py)
 
+# Panel-only additions on top of the shared Studio CSS (gwui.CSS untouched):
+# inline field errors, empty states, usage bars, order timeline, numbered
+# connection steps, graph axis captions, sortable headers, mobile/focus fixes.
+PANEL_EXTRA_CSS = """
+.field-err{display:none;color:#fecaca;font-size:13px;margin-top:5px;line-height:1.45}
+.field-err.show{display:block}
+.inp[aria-invalid="true"]{border-color:rgba(248,113,113,.65)}
+.empty{border:1px dashed var(--line);border-radius:12px;padding:18px;text-align:center;color:var(--muted)}
+.empty b{color:var(--txt);display:block;margin-bottom:4px;font-size:15px}
+.usagebars{margin:10px 0 2px;display:grid;gap:8px;max-width:560px}
+.usagebar-row{font-size:13px;color:var(--muted)}
+.usagebar-row .row{margin-bottom:3px}
+.usagebar{height:8px;background:var(--inset);border:1px solid var(--line);border-radius:99px;overflow:hidden}
+.usagebar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .4s}
+.usagebar i.warn{background:linear-gradient(90deg,#f59e0b,#ef4444)}
+.timeline{display:flex;gap:0;list-style:none;margin:12px 0 4px;padding:0;flex-wrap:wrap}
+.timeline li{flex:1;min-width:96px;text-align:center;color:var(--muted);font-size:12.5px;position:relative;padding-top:18px}
+.timeline li:before{content:"";position:absolute;top:4px;left:50%;transform:translateX(-50%);width:11px;height:11px;border-radius:50%;background:var(--inset);border:2px solid var(--line)}
+.timeline li:after{content:"";position:absolute;top:9px;left:calc(-50% + 8px);right:calc(50% + 8px);height:2px;background:var(--line)}
+.timeline li:first-child:after{display:none}
+.timeline li.done{color:#bbf7d0}.timeline li.done:before{background:var(--accent);border-color:var(--accent)}
+.timeline li.done:after{background:var(--accent)}
+.timeline li.current{color:var(--txt);font-weight:700}
+.timeline li.current:before{border-color:var(--accent);box-shadow:0 0 0 4px rgba(16,185,129,.18)}
+.connsteps{margin:10px 0 10px 20px;padding:0;line-height:1.75;color:var(--muted);font-size:14px}
+.connsteps b,.connsteps code{color:var(--txt)}
+.graphmeta{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);margin-top:4px;font-family:var(--mono)}
+.sortbtn{background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:2px 0;text-transform:inherit;letter-spacing:inherit}
+.sortbtn:hover{color:var(--txt)}
+.buysummary{border:1px solid rgba(16,185,129,.35);background:rgba(16,185,129,.06);border-radius:12px;padding:14px 16px;margin-top:16px;line-height:1.7}
+.relayline{font-size:13.5px;margin:6px 0}
+.btn[aria-busy="true"]{opacity:.65;cursor:wait}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#console{max-height:420px;overflow:auto}
+@media(max-width:760px){
+ .main{padding:14px}.card{padding:16px}.row{flex-wrap:wrap;gap:8px}
+ .btn{min-height:44px;padding:10px 14px}.inp{font-size:16px;min-height:44px}
+ pre{overflow-x:auto;font-size:12.5px}.procwrap{overflow-x:auto}
+ table.proc{min-width:560px}.graphgrid,.statgrid{grid-template-columns:1fr}
+ .timeline li{min-width:76px;font-size:11.5px}.usagebars{max-width:none}
+ .navbtn{min-height:44px}
+}
+"""
+
+
+def _ui_js_tag() -> str:
+    """Shared gwui toast/copy/busy helpers (window.gwToast/gwCopy/gwBusy)
+    when gwui provides UI_JS; empty string otherwise. Panel JS always
+    feature-detects them and falls back to its own message elements."""
+    js = getattr(gwui, "UI_JS", "") or ""
+    if not isinstance(js, str) or not js.strip():
+        return ""
+    return js if "<script" in js else f"<script>{js}</script>"
+
+
 
 def _page(title: str, body: str) -> str:
     return (gwui.head(title) + "<body>" + gwui.topnav()
@@ -1846,60 +1901,89 @@ def render_auth_page(mode: str) -> str:
              else "Already have an account? <a href='/login'>Login</a>"
              if not is_login else "Registration is disabled on this panel")
     body = f"""
+<style>{PANEL_EXTRA_CSS}</style>
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>{title}</h1>
   <div class="sub">COMMANDOR VPS STUDIO · SSH VPS + bot hosting</div>
-  <form id="authForm">
+  <form id="authForm" novalidate>
     <label for="username">Username</label>
-    <input class="inp" id="username" pattern="[a-z_][a-z0-9_-]{{0,31}}" required autocomplete="username">
+    <input class="inp" id="username" pattern="[a-z_][a-z0-9_-]{{0,31}}" required autocomplete="username" aria-describedby="usernameErr">
+    <div class="field-err" id="usernameErr" role="alert"></div>
     <label for="password">Password</label>
-    <input class="inp" id="password" type="password" required minlength="8"
+    <input class="inp" id="password" type="password" required minlength="8" aria-describedby="passwordErr"
            autocomplete="{'current-password' if is_login else 'new-password'}">
-    <div style="margin-top:16px"><button class="btn pr" type="submit" style="width:100%">{title}</button></div>
-    <div id="msg" class="msg"></div>
+    <div class="field-err" id="passwordErr" role="alert"></div>
+    <div style="margin-top:16px"><button class="btn pr" id="authBtn" type="submit" style="width:100%">{title}</button></div>
+    <div id="msg" class="msg" role="status" aria-live="polite"></div>
   </form>
-  <form id="twofaForm" style="display:none">
+  <form id="twofaForm" style="display:none" novalidate>
     <label for="twofaCode">Authenticator code</label>
-    <input class="inp" id="twofaCode" inputmode="numeric" autocomplete="one-time-code"
+    <input class="inp" id="twofaCode" inputmode="numeric" autocomplete="one-time-code" aria-describedby="twofaErr"
            placeholder="123456 or recovery code">
+    <div class="field-err" id="twofaErr" role="alert"></div>
     <div class="sub" style="margin-top:8px">Enter the 6-digit code from your authenticator
     app, or one of your recovery codes.</div>
-    <div style="margin-top:16px"><button class="btn pr" type="submit" style="width:100%">Verify & login</button></div>
-    <div id="msg2" class="msg"></div>
+    <div style="margin-top:16px"><button class="btn pr" id="twofaBtn" type="submit" style="width:100%">Verify & login</button></div>
+    <div id="msg2" class="msg" role="status" aria-live="polite"></div>
   </form>
   <div class="sub" style="margin-top:14px">{other} · <a href="/">Home</a></div>
 </div>
+{_ui_js_tag()}
 <script>
-var pendingToken=null;
+var pendingToken=null,AUTH_BUSY=false;
+function $(id){{return document.getElementById(id);}}
+function toast(t,ok){{try{{if(window.gwToast)window.gwToast(t,ok?"success":"error");}}catch(e){{}}}}
+function setMsg(id,t,ok){{var m=$(id);m.className="msg "+(ok?"ok":"err");m.textContent=t;toast(t,ok);}}
+function fieldErr(inputId,errId,t){{var e=$(errId),i=$(inputId);
+  if(e){{e.textContent=t||"";e.className="field-err"+(t?" show":"");}}
+  if(i){{if(t)i.setAttribute("aria-invalid","true");else i.removeAttribute("aria-invalid");}}
+  return !t;}}
+function busy(btn,on,label){{if(!btn)return;
+  /* manual busy state; gwBusy(btn,label,promise) is used in the panel */
+  if(on){{btn.dataset.orig=btn.textContent;btn.disabled=true;btn.setAttribute("aria-busy","true");
+    if(label)btn.textContent=label;}}
+  else{{btn.disabled=false;btn.removeAttribute("aria-busy");
+    if(btn.dataset.orig)btn.textContent=btn.dataset.orig;}}}}
 function postJson(url,body){{
   return fetch(url,{{method:'POST',headers:{{'Content-Type':'application/json','X-Panel-Request':'1'}},
     body:JSON.stringify(body)}})
   .then(function(r){{return r.json().catch(function(){{return{{}};}}).then(function(j){{return{{s:r.status,j:j}};}});}});
 }}
-document.getElementById('authForm').addEventListener('submit',function(e){{
-  e.preventDefault();
-  var msg=document.getElementById('msg');
-  postJson('{endpoint}',{{username:document.getElementById('username').value.trim().toLowerCase(),
-                          password:document.getElementById('password').value}})
+$('authForm').addEventListener('submit',function(e){{
+  e.preventDefault();if(AUTH_BUSY)return;
+  var user=$('username').value.trim().toLowerCase(),pw=$('password').value,valid=true;
+  if(!/^[a-z_][a-z0-9_-]{{0,31}}$/.test(user)){{fieldErr('username','usernameErr','Use lowercase letters, digits, _ or - (start with a letter or _).');valid=false;}}
+  else fieldErr('username','usernameErr','');
+  if(pw.length<8){{fieldErr('password','passwordErr','Password must be at least 8 characters.');valid=false;}}
+  else fieldErr('password','passwordErr','');
+  if(!valid){{(user&&pw.length>=8?$('username'):$('password')).focus();return;}}
+  AUTH_BUSY=true;busy($('authBtn'),true,'Please wait…');
+  postJson('{endpoint}', {{username:user,password:pw}})
   .then(function(x){{
-    if(x.j.ok) location.href='/panel';
-    else if(x.j.need_2fa && x.j.pending_token){{
+    if(x.j.ok){{setMsg('msg','✓ Success — opening your panel…',true);location.href='/panel';return;}}
+    AUTH_BUSY=false;busy($('authBtn'),false);
+    if(x.j.need_2fa && x.j.pending_token){{
       pendingToken=x.j.pending_token;
-      document.getElementById('authForm').style.display='none';
-      document.getElementById('twofaForm').style.display='block';
-      document.getElementById('twofaCode').focus();
-    }}
-    else {{msg.className='msg err';msg.textContent='✗ '+(x.j.error||('HTTP '+x.s));}} }})
-  .catch(function(){{msg.className='msg err';msg.textContent='✗ network error';}});
+      $('authForm').style.display='none';$('twofaForm').style.display='block';
+      setMsg('msg2','Password accepted — now enter your authenticator code.',true);
+      $('twofaCode').focus();
+    }}else setMsg('msg','✗ '+(x.j.error||('HTTP '+x.s))+' — check your details and try again.');}})
+  .catch(function(){{AUTH_BUSY=false;busy($('authBtn'),false);
+    setMsg('msg','✗ Network error — check your connection and try again.');}});
 }});
-document.getElementById('twofaForm').addEventListener('submit',function(e){{
-  e.preventDefault();
-  var msg=document.getElementById('msg2');
-  postJson('/panel/api/login/2fa',{{pending_token:pendingToken,
-    code:document.getElementById('twofaCode').value.trim()}})
-  .then(function(x){{ if(x.j.ok) location.href='/panel';
-    else {{msg.className='msg err';msg.textContent='✗ '+(x.j.error||('HTTP '+x.s));}} }})
-  .catch(function(){{msg.className='msg err';msg.textContent='✗ network error';}});
+$('twofaForm').addEventListener('submit',function(e){{
+  e.preventDefault();if(AUTH_BUSY)return;
+  var code=$('twofaCode').value.trim();
+  if(!code){{fieldErr('twofaCode','twofaErr','Enter the 6-digit authenticator code or a recovery code.');$('twofaCode').focus();return;}}
+  fieldErr('twofaCode','twofaErr','');
+  AUTH_BUSY=true;busy($('twofaBtn'),true,'Verifying…');
+  postJson('/panel/api/login/2fa',{{pending_token:pendingToken,code:code}})
+  .then(function(x){{
+    if(x.j.ok){{setMsg('msg2','✓ Verified — opening your panel…',true);location.href='/panel';return;}}
+    AUTH_BUSY=false;busy($('twofaBtn'),false);
+    setMsg('msg2','✗ '+(x.j.error||('HTTP '+x.s)));}})
+  .catch(function(){{AUTH_BUSY=false;busy($('twofaBtn'),false);
+    setMsg('msg2','✗ Network error — check your connection and try again.');}});
 }});
 </script>"""
     return _page(title + " · COMMANDOR VPS STUDIO", body)
@@ -1917,7 +2001,62 @@ function api(path,method,body){
   return fetch(path,o).then(function(r){return r.json().catch(function(){return{};})
     .then(function(j){return{s:r.status,j:j};});});
 }
-function msg(t,ok){var m=$("msg");m.textContent=t||"";m.className="msg "+(ok?"ok":"err");}
+function toast(t,ok){try{if(window.gwToast)window.gwToast(t,ok?"success":"error");}catch(e){}}
+function msg(t,ok){var m=$("msg");if(m){m.textContent=t||"";m.className="msg "+(ok?"ok":"err");}
+  if(t)toast(t,ok);}
+/* Double-submit guard + loading state. Uses gwui.gwBusy when present,
+   always also disables the button itself so it works standalone. */
+function withBusy(btn,label,fn){
+  if(btn&&btn.dataset&&btn.dataset.busy)return Promise.resolve();
+  if(btn&&window.gwBusy){
+    return window.gwBusy(btn,label||"Working…",fn).catch(function(){
+      msg("✗ network error — check your connection and try again");});}
+  var orig=btn?btn.textContent:"";
+  if(btn){btn.dataset.busy="1";btn.disabled=true;btn.setAttribute("aria-busy","true");
+    if(label)btn.textContent=label;}
+  function done(){if(btn){delete btn.dataset.busy;btn.disabled=false;
+    btn.removeAttribute("aria-busy");if(label)btn.textContent=orig;}}
+  return Promise.resolve().then(fn).then(function(r){done();return r;},
+    function(){done();msg("✗ network error — check your connection and try again");});
+}
+function fieldErr(inputId,errId,t){var e=$(errId),i=$(inputId);
+  if(e){e.textContent=t||"";e.className="field-err"+(t?" show":"");}
+  if(i){if(t)i.setAttribute("aria-invalid","true");else i.removeAttribute("aria-invalid");}
+  return !t;}
+function daysLeft(ts){if(!ts)return null;return Math.ceil((ts*1000-Date.now())/86400000);}
+function expiryText(ts,label){var d=daysLeft(ts);if(d===null)return "";
+  var date=new Date(ts*1000).toLocaleDateString();
+  if(d<0)return label+" expired "+date;
+  if(d===0)return label+" expires today ("+date+")";
+  if(d===1)return label+" expires tomorrow ("+date+")";
+  return label+" expires in "+d+" days ("+date+")";}
+function statusBadge(st){
+  var map={running:["● Running","tag ok"],active:["● Active — SSH ready","tag ok"],
+    stopped:["■ Stopped","tag"],live:["● Live","tag ok"],
+    pending_payment:["◐ Pending payment","tag"],awaiting_setup:["◐ Awaiting setup","tag"],
+    provisioning:["◐ Provisioning","tag"],failed:["✗ Failed","tag bad"],
+    suspended:["✗ Suspended","tag bad"],deleted:["Deleted","tag bad"]};
+  var m=map[st]||[st||"unknown","tag"];
+  return "<span class='"+m[1]+"'>"+esc(m[0])+"</span>";}
+function emptyHtml(title,hint,btnHtml){
+  return "<div class='empty'><b>"+esc(title)+"</b>"+esc(hint)+
+    (btnHtml?"<div style='margin-top:12px'>"+btnHtml+"</div>":"")+"</div>";}
+function usageBar(label,used,limit,usedText,limitText){
+  var pct=limit>0?Math.min(100,Math.round(used/limit*100)):0;
+  return "<div class='usagebar-row'><div class='row'><span>"+esc(label)+"</span><span>"+
+    esc(usedText)+" / "+esc(limitText)+(limit>0?" ("+pct+"%)":"")+"</span></div>"+
+    "<div class='usagebar' role='progressbar' aria-label='"+esc(label)+"' aria-valuenow='"+pct+
+    "' aria-valuemin='0' aria-valuemax='100'><i class='"+(pct>=85?"warn":"")+
+    "' style='width:"+pct+"%'></i></div></div>";}
+function renderUsageBars(){
+  var el=$("usageBars");if(!el||!ME)return;
+  var quota=ME.limits.quota_mb*1024*1024;
+  el.innerHTML=
+    usageBar("Servers used",ME.servers_used,ME.is_owner?0:ME.limits.servers,
+      String(ME.servers_used),ME.is_owner?"unlimited (Owner)":String(ME.limits.servers))+
+    usageBar("Storage quota",ME.usage_bytes,quota,fmtBytes(ME.usage_bytes),ME.limits.quota_mb+" MB")+
+    (ME.plan_expires?"<div class='usagebar-row'>"+esc(expiryText(ME.plan_expires,"Plan"))+"</div>":"");
+}
 function refresh(){
   return api("/panel/api/me").then(function(x){
     if(x.s===401){location.href="/login";return;}
@@ -1930,7 +2069,8 @@ function refresh(){
       ?("Servers "+ME.servers_used+" · unlimited · storage "+fmtBytes(ME.usage_bytes)+" / "+ME.limits.quota_mb+" MB")
       :("Servers "+ME.servers_used+"/"+ME.limits.servers+
         " · storage "+fmtBytes(ME.usage_bytes)+" / "+ME.limits.quota_mb+" MB"+
-        (ME.plan_expires?" · plan expires "+new Date(ME.plan_expires*1000).toLocaleDateString():""));
+        (ME.plan_expires?" · "+expiryText(ME.plan_expires,"plan"):""));
+    renderUsageBars();
     $("plansCard").style.display=ME.is_owner?"none":"block";
     $("payInfo").textContent=ME.is_owner?"Owner — unlimited plan, no upgrade needed."
       :(ME.payment_info?("Upgrade: "+ME.payment_info+" — admin activates manually after payment.")
@@ -1940,7 +2080,40 @@ function refresh(){
     renderVps();
     renderServers();
     renderTerminal();
-  });
+    updateBuySummary();
+  }).catch(function(){msg("✗ could not load your panel — check connection and refresh");});
+}
+function vpsTimeline(o){
+  var stage=o.status==="live"?2:(o.status==="pending_payment"?0:1);
+  var labels=["Ordered","Provisioning","Live"];
+  var sub=o.status==="pending_payment"?"waiting for payment":
+    o.status==="awaiting_setup"?"owner setup pending":
+    o.status==="failed"?"failed — see error below":
+    o.status==="suspended"?"suspended":o.status==="deleted"?"deleted":"";
+  return "<ol class='timeline' aria-label='Dedicated VPS status'>"+labels.map(function(l,i){
+    var cls=i<stage||o.status==="live"?"done":(i===stage?"current":"");
+    return "<li class='"+cls+"'"+(cls==="current"?" aria-current='step'":"")+">"+l+
+      (i===stage&&sub?"<br><span class='sub'>"+esc(sub)+"</span>":"")+"</li>";}).join("")+"</ol>";
+}
+function connDetailsText(t){
+  return "Host: "+t.host+"\nPort: "+t.port+"\nUsername: "+t.username+
+    "\nAuth: SSH password or key\n\nssh -p "+t.port+" "+t.username+"@"+t.host;}
+function copyOrderConn(id,btn){var o=(VPS_ORDERS||[]).filter(function(x){return x.id===id;})[0];
+  if(o&&o.termius)copyText(connDetailsText(o.termius),"connection details copied",btn);}
+function copyServerConn(id,btn){var sv=(SERVERS||[]).filter(function(x){return x.id===id;})[0];
+  var t=sv&&sv.connect?sv.connect.termius:null;
+  if(t&&t.host)copyText(connDetailsText(t),"connection details copied",btn);
+  else msg("relay endpoint not ready yet — refresh in a few seconds");}
+function updateBuySummary(){
+  var el=$("vpsBuySummary");if(!el)return;
+  var key=$("vpsPlan")?$("vpsPlan").value:"",p=VPS_CATALOG[key];
+  if(!p){el.innerHTML="<b>Order summary</b><div class='sub'>Choose specs above — price and disk update here before you confirm.</div>";return;}
+  var disk=$("vpsDisk")?$("vpsDisk").value:"",user=$("vpsUser")?$("vpsUser").value.trim():"";
+  el.innerHTML="<b>Order summary</b>"+
+    "<div>"+esc(p.label)+" dedicated VPS · "+esc(p.cpu)+" · "+esc(p.ram_mb)+" MB RAM</div>"+
+    "<div>Disk: "+esc(disk)+" GB (included)"+(user?" · SSH user: <code>"+esc(user)+"</code>":"")+"</div>"+
+    "<div style='font-size:18px'><b>Total: $"+esc(p.price_usd)+" / 30 days</b></div>"+
+    "<div class='sub'>Payment is manual — after buying, pay the owner and your instance is provisioned. Max 1 dedicated VPS per customer.</div>";
 }
 function renderVps(){
   var cards="";
@@ -1951,7 +2124,8 @@ function renderVps(){
       "<div class='sub'>"+esc(p.cpu)+" · "+esc(p.ram_mb)+" MB RAM<br>Your own dedicated instance + disk<br>SSH password or key · Termius endpoint</div>"+
       "<div style='margin-top:10px'><button class='btn pr' onclick=\"selectVpsPlan('"+esc(key)+"')\">Choose "+esc(p.label)+"</button></div></div>";
   });
-  $("vpsCards").innerHTML=cards;
+  $("vpsCards").innerHTML=cards||emptyHtml("No dedicated VPS plans available",
+    "The catalog is empty right now — check back later or ask the owner.");
   var sel=$("vpsPlan");
   if(sel&&!sel.options.length){
     Object.keys(VPS_CATALOG).forEach(function(key){
@@ -1965,15 +2139,15 @@ function renderVps(){
   }
   var html="";
   VPS_ORDERS.forEach(function(o){
-    var tag=o.status==="live"?"tag ok":(o.status==="failed"||o.status==="suspended"?"tag bad":"tag");
     html+="<div class='card'><div class='row'><strong>"+esc(o.label||o.plan)+" dedicated VPS</strong>"+
-      "<span class='"+tag+"'>"+esc(o.status)+"</span></div>"+
+      statusBadge(o.status)+"</div>"+vpsTimeline(o)+
       "<div class='sub'>"+esc(o.cpu)+" · "+esc(o.ram_mb)+" MB RAM · "+esc(o.disk_gb)+" GB disk · $"+esc(o.price_usd)+"/30 days"+
-      (o.expires_at?" · expires "+new Date(o.expires_at*1000).toLocaleDateString():"")+"</div>";
+      (o.expires_at?" · "+esc(expiryText(o.expires_at,"VPS")):"")+"</div>";
     if(o.termius){
       html+="<div class='sub'><b>Termius easy connect</b> — no apps:</div><pre>Host: "+esc(o.termius.host)+
         "\nPort: "+esc(o.termius.port)+"\nUsername: "+esc(o.termius.username)+
-        "\nAuth: SSH password or key\n\nssh -p "+esc(o.termius.port)+" "+esc(o.termius.username)+"@"+esc(o.termius.host)+"</pre>";
+        "\nAuth: SSH password or key\n\nssh -p "+esc(o.termius.port)+" "+esc(o.termius.username)+"@"+esc(o.termius.host)+"</pre>"+
+        "<button class='btn pr' onclick=\"copyOrderConn('"+esc(o.id)+"',this)\">Copy all connection details</button>";
     }else if(o.status==="pending_payment"){
       html+="<div class='sub'>Waiting for payment confirmation. "+esc(o.payment_info||"Pay the owner, then your VPS is provisioned.")+"</div>";
     }else if(o.status==="awaiting_setup"){
@@ -1984,48 +2158,68 @@ function renderVps(){
     if(o.service_url)html+="<div class='sub'>Instance: <a href='"+esc(o.service_url)+"' target='_blank' rel='noopener'>"+esc(o.service_url)+"</a></div>";
     if(o.error)html+="<div class='sub' style='color:var(--bad)'>"+esc(o.error)+"</div>";
     if(o.status!=="deleted")
-      html+="<div style='margin-top:10px'><button class='btn' onclick=\"refreshVps('"+esc(o.id)+"')\">Refresh status</button></div>";
+      html+="<div style='margin-top:10px'><button class='btn' onclick=\"refreshVps('"+esc(o.id)+"',this)\">Refresh status</button></div>";
     html+="</div>";
   });
-  $("vpsOrders").innerHTML=html||"<div class='card sub'>No dedicated VPS yet — choose specs above and buy.</div>";
+  $("vpsOrders").innerHTML=html||"<div class='card'>"+emptyHtml("No dedicated VPS yet",
+    "Choose specs above, check the order summary, then Buy VPS. Your Termius host/port appears here once it is live.")+"</div>";
 }
-function selectVpsPlan(key){$("vpsPlan").value=key;$("vpsBuyCard").scrollIntoView({behavior:"smooth"});}
-function refreshVps(id){
-  api("/panel/api/vps/"+id+"/refresh","POST",{}).then(function(x){
-    msg(x.j.ok?"status: "+x.j.order.status:(x.j.error||"failed"),x.j.ok);refresh();});}
-function buyVps(){
+function selectVpsPlan(key){$("vpsPlan").value=key;updateBuySummary();
+  $("vpsBuyCard").scrollIntoView({behavior:"smooth"});
+  var b=$("vpsBuyBtn");if(b)b.focus({preventScroll:true});}
+function refreshVps(id,btn){
+  return withBusy(btn,"Refreshing…",function(){
+    return api("/panel/api/vps/"+id+"/refresh","POST",{}).then(function(x){
+      msg(x.j.ok?"✓ VPS status: "+x.j.order.status:(x.j.error||"refresh failed"),x.j.ok);
+      return refresh();});});}
+function buyVps(btn){
   var body={plan:$("vpsPlan").value,disk_gb:parseInt($("vpsDisk").value,10),
     ssh_username:$("vpsUser").value.trim().toLowerCase(),
     pubkey:$("vpsKey").value.trim()};
   if($("vpsPw").value)body.password=$("vpsPw").value;
   if($("vpsGenPw").checked)body.generate_password=true;
-  if(!confirm("Buy "+body.plan+" dedicated VPS ("+body.disk_gb+" GB disk)?"))return;
-  api("/panel/api/vps/buy","POST",body).then(function(x){
-    if(x.j.generated_password){
-      var out=$("vpsGenPwOut");out.style.display="block";
-      out.textContent="Generated SSH password — save it now, shown once:\n"+x.j.generated_password;
-    }
-    msg(x.j.ok?"VPS order created: "+x.j.order.status:(x.j.error||"buy failed"),x.j.ok);
-    refresh();});
+  var valid=true;
+  if(!/^[a-z_][a-z0-9_-]{0,31}$/.test(body.ssh_username)){
+    fieldErr("vpsUser","vpsUserErr","SSH username: lowercase letters, digits, _ or - (start with a letter or _).");valid=false;}
+  else fieldErr("vpsUser","vpsUserErr","");
+  if(body.password&&body.password.length<12){
+    fieldErr("vpsPw","vpsAuthErr","SSH password must be at least 12 characters.");valid=false;}
+  else if(!body.pubkey&&!body.password&&!body.generate_password){
+    fieldErr("vpsPw","vpsAuthErr","Add an SSH public key, set a password (min 12 chars), or tick Generate.");valid=false;}
+  else fieldErr("vpsPw","vpsAuthErr","");
+  if(!valid){msg("fix the highlighted fields, then buy again");return;}
+  var p=VPS_CATALOG[body.plan]||{};
+  if(!confirm("Buy "+(p.label||body.plan)+" dedicated VPS — "+(p.cpu||"")+", "+
+      (p.ram_mb||"")+" MB RAM, "+body.disk_gb+" GB disk, $"+(p.price_usd||"?")+"/30 days?"))return;
+  return withBusy(btn||$("vpsBuyBtn"),"Creating order…",function(){
+    return api("/panel/api/vps/buy","POST",body).then(function(x){
+      if(x.j.generated_password){
+        var out=$("vpsGenPwOut");out.style.display="block";
+        out.textContent="Generated SSH password — save it now, shown once:\n"+x.j.generated_password;
+      }
+      if(x.j.ok){$("vpsPw").value="";
+        msg("✓ VPS order created ("+x.j.order.status+") — pay the owner, then watch Ordered → Provisioning → Live below",true);}
+      else msg("✗ "+(x.j.error||"buy failed")+" — nothing was charged, fix and retry");
+      return refresh();});});
 }
 function renderServers(){
   var html="";
   SERVERS.forEach(function(s){
-    var tag=s.status==="running"||s.status==="active"?"tag ok":"tag";
-    html+="<div class='card'><div class='row'><strong>"+esc(s.name)+"</strong><span class='"+tag+"'>"+esc(s.status)+"</span></div>"+
+    html+="<div class='card'><div class='row'><strong>"+esc(s.name)+"</strong>"+statusBadge(s.status)+"</div>"+
       "<div class='sub'>"+esc(s.type)+(s.template?" · "+esc(s.template):"")+
       (s.pid?" · pid "+s.pid:"")+(s.usage_bytes!=null?" · "+fmtBytes(s.usage_bytes):"")+"</div>";
     if(s.type==="bot"){
       html+="<div class='row' style='justify-content:flex-start;margin-top:10px'>"+
-        "<button class='btn pr' onclick=\"power('"+s.id+"','start')\">Start</button>"+
-        "<button class='btn' onclick=\"power('"+s.id+"','stop')\">Stop</button>"+
-        "<button class='btn' onclick=\"power('"+s.id+"','restart')\">Restart</button>"+
+        "<button class='btn pr' onclick=\"power('"+s.id+"','start',this)\""+(s.status==="running"?" disabled":"")+">Start</button>"+
+        "<button class='btn' onclick=\"power('"+s.id+"','stop',this)\""+(s.status!=="running"?" disabled":"")+">Stop</button>"+
+        "<button class='btn' onclick=\"power('"+s.id+"','restart',this)\">Restart</button>"+
         "<button class='btn' onclick=\"openServer('"+s.id+"')\">Console & files</button>"+
-        "<button class='btn danger' onclick=\"delServer('"+s.id+"')\">Delete</button></div>"+
+        "<button class='btn danger' onclick=\"delServer('"+s.id+"',this)\">Delete</button></div>"+
         "<label>Startup command</label><input class='inp mono' id='cmd-"+s.id+"' value=\""+esc(s.command)+"\">"+
         "<label>Env vars (KEY=value per line; existing: "+esc((s.env_keys||[]).join(", ")||"none")+" — values hidden, empty value deletes)</label>"+
         "<textarea class='inp mono' id='env-"+s.id+"' placeholder='BOT_TOKEN=...'></textarea>"+
-        "<div style='margin-top:8px'><button class='btn' onclick=\"saveSettings('"+s.id+"')\">Save command & env</button></div>";
+        "<div class='field-err' id='seterr-"+s.id+"' role='alert'></div>"+
+        "<div style='margin-top:8px'><button class='btn' onclick=\"saveSettings('"+s.id+"',this)\">Save command & env</button></div>";
     }else{
       var t=s.connect.termius||{};
       var termBlock=(t.host&&t.port)
@@ -2033,24 +2227,30 @@ function renderServers(){
         : esc(t.note||"public endpoint starting…");
       html+="<div class='sub'><b>Termius easy connect</b> — no Tailscale/cloudflared app:</div>"+
         "<pre>"+termBlock+"\nTailnet: "+esc(s.connect.tailscale)+"\nFallback: "+esc(s.connect.cloudflared)+"</pre>"+
+        "<div class='row' style='justify-content:flex-start'><button class='btn pr' onclick=\"copyServerConn('"+s.id+"',this)\">Copy all connection details</button>"+
+        "<button class='btn' onclick=\"showView('terminal')\">Termius steps</button></div>"+
         (t.note?"<div class='sub'>"+esc(t.note)+"</div>":"")+
         "<div class='sub'>Password login: <b>"+(s.password_login?"ON — Termius username + password works":"OFF (key only)")+"</b></div>"+
         "<label>SSH password (min 12 chars; leave empty to keep current)</label>"+
-        "<input class='inp' type='password' id='pw-"+s.id+"' autocomplete='new-password' placeholder='new SSH password'>"+
+        "<input class='inp' type='password' id='pw-"+s.id+"' autocomplete='new-password' placeholder='new SSH password' aria-describedby='pwerr-"+s.id+"'>"+
+        "<div class='field-err' id='pwerr-"+s.id+"' role='alert'></div>"+
         "<div class='row' style='justify-content:flex-start;margin-top:8px'>"+
-        "<button class='btn pr' onclick=\"saveSshPassword('"+s.id+"')\">Set password</button>"+
-        "<button class='btn' onclick=\"generateSshPassword('"+s.id+"')\">Generate password</button>"+
-        (s.password_login?"<button class='btn danger' onclick=\"disableSshPassword('"+s.id+"')\">Disable password login</button>":"")+
+        "<button class='btn pr' onclick=\"saveSshPassword('"+s.id+"',this)\">Set password</button>"+
+        "<button class='btn' onclick=\"generateSshPassword('"+s.id+"',this)\">Generate password</button>"+
+        (s.password_login?"<button class='btn danger' onclick=\"disableSshPassword('"+s.id+"',this)\">Disable password login</button>":"")+
         "</div><pre class='mono' id='genpw-"+s.id+"' style='display:none'></pre>"+
-        "<label>Replace SSH public key</label><textarea class='inp mono' id='key-"+s.id+"' placeholder='ssh-ed25519 AAAA...'></textarea>"+
+        "<label>Replace SSH public key</label><textarea class='inp mono' id='key-"+s.id+"' placeholder='ssh-ed25519 AAAA...' aria-describedby='keyerr-"+s.id+"'></textarea>"+
+        "<div class='field-err' id='keyerr-"+s.id+"' role='alert'></div>"+
         "<div class='row' style='justify-content:flex-start;margin-top:8px'>"+
-        "<button class='btn' onclick=\"saveKey('"+s.id+"')\">Update key</button>"+
-        "<button class='btn danger' onclick=\"delServer('"+s.id+"')\">Remove SSH VPS</button></div>"+
+        "<button class='btn' onclick=\"saveKey('"+s.id+"',this)\">Update key</button>"+
+        "<button class='btn danger' onclick=\"delServer('"+s.id+"',this)\">Remove SSH VPS</button></div>"+
         "<div class='sub'>Removing deletes the SSH account; your home data folder is kept.</div>";
     }
     html+="</div>";
   });
-  $("servers").innerHTML=html||"<div class='card sub'>No servers yet — create your first one above.</div>";
+  $("servers").innerHTML=html||"<div class='card'>"+emptyHtml("No servers yet",
+    "Create your first bot server or SSH VPS with the form above — it appears here with Start/Stop and Termius details.",
+    "<button class='btn pr' onclick=\"document.getElementById('cName').focus()\">Create a server</button>")+"</div>";
 }
 function render2fa(){
   if(!ME)return;
@@ -2061,13 +2261,16 @@ function render2fa(){
   $("twofaSetupBtn").textContent=on?"Replace authenticator":"Set up 2FA";
   $("twofaDisableWrap").style.display=on?"block":"none";
 }
-function setup2fa(){
+function setup2fa(btn){
   var body={};
   if(ME&&ME.twofa_enabled){
     body.password=$("twofaPw").value;body.code=$("twofaCode").value.trim();
-    if(!body.password||!body.code){msg("enter password + current code below first, then Replace");return;}
+    if(!body.password||!body.code){
+      fieldErr("twofaPw","twofaDisableErr","Enter your password + current code below first, then Replace.");return;}
   }
-  api("/panel/api/2fa/setup","POST",body).then(function(x){
+  fieldErr("twofaPw","twofaDisableErr","");
+  return withBusy(btn,"Preparing…",function(){
+  return api("/panel/api/2fa/setup","POST",body).then(function(x){
     if(!x.j.ok){msg(x.j.error||"setup failed");return;}
     $("twofaSetup").style.display="block";
     $("twofaQr").innerHTML=x.j.qr_data_uri
@@ -2076,19 +2279,24 @@ function setup2fa(){
     $("twofaSecret").textContent=x.j.secret;
     $("twofaUri").textContent=x.j.otpauth_uri;
     msg("scan the QR, then enter the 6-digit code to enable",true);
-  });
+  });});
 }
-function enable2fa(){
-  api("/panel/api/2fa/enable","POST",{code:$("twofaEnableCode").value.trim()}).then(function(x){
+function enable2fa(btn){
+  var code=$("twofaEnableCode").value.trim();
+  if(!/^\d{6}$/.test(code)){fieldErr("twofaEnableCode","twofaEnableErr",
+    "Enter the 6-digit code from your authenticator app.");$("twofaEnableCode").focus();return;}
+  fieldErr("twofaEnableCode","twofaEnableErr","");
+  return withBusy(btn,"Enabling…",function(){
+  return api("/panel/api/2fa/enable","POST",{code:code}).then(function(x){
     if(!x.j.ok){msg(x.j.error||"enable failed");return;}
     $("twofaSetup").style.display="none";
     $("twofaRecovery").style.display="block";
     $("twofaRecoveryCodes").textContent=(x.j.recovery_codes||[]).join("\n");
-    msg("2FA enabled — save your recovery codes now, they are shown once",true);
-    refresh();
-  });
+    msg("✓ 2FA enabled — save your recovery codes now, they are shown once",true);
+    return refresh();
+  });});
 }
-function downloadRecoveryCodes(){
+function downloadRecoveryCodes(btn){
   var codes=$("twofaRecoveryCodes").textContent.trim();
   if(!codes){msg("no recovery codes to download");return;}
   var user=(ME&&ME.username)||"panel";
@@ -2103,107 +2311,212 @@ function downloadRecoveryCodes(){
   setTimeout(function(){URL.revokeObjectURL(a.href);},1000);
   msg("recovery codes downloaded — keep the file safe",true);
 }
-function copyRecoveryCodes(){
+function copyRecoveryCodes(btn){
   var codes=$("twofaRecoveryCodes").textContent.trim();
   if(!codes){msg("no recovery codes to copy");return;}
-  if(navigator.clipboard&&navigator.clipboard.writeText){
-    navigator.clipboard.writeText(codes).then(function(){msg("recovery codes copied",true);},
-      function(){msg("copy failed — use Download instead");});
-  }else msg("copy unavailable — use Download instead");
+  copyText(codes,"recovery codes copied",btn);
 }
-function disable2fa(){
+function disable2fa(btn){
+  if(!$("twofaPw").value||!$("twofaCode").value.trim()){
+    fieldErr("twofaPw","twofaDisableErr","Enter your password and a current authenticator/recovery code.");return;}
+  fieldErr("twofaPw","twofaDisableErr","");
   if(!confirm("Disable 2FA? You will be logged out everywhere."))return;
-  api("/panel/api/2fa/disable","POST",
+  return withBusy(btn,"Disabling…",function(){
+  return api("/panel/api/2fa/disable","POST",
       {password:$("twofaPw").value,code:$("twofaCode").value.trim()}).then(function(x){
-    if(x.j.ok){location.href="/login";}
-    else msg(x.j.error||"disable failed");
-  });
+    if(x.j.ok){msg("✓ 2FA disabled — logging you out",true);location.href="/login";}
+    else msg("✗ "+(x.j.error||"disable failed"));
+  });});
 }
-function power(id,action){api("/panel/api/servers/"+id+"/"+action,"POST",{}).then(function(x){
-  msg(x.j.ok?action+" ok":(x.j.error||"failed"),x.j.ok);refresh();if(CURRENT===id)loadLog();});}
-function delServer(id){if(!confirm("Delete this server? Bot workspace files are deleted."))return;
-  api("/panel/api/servers/"+id+"/delete","POST",{}).then(function(x){
-    msg(x.j.ok?(x.j.note||"deleted"):(x.j.error||"failed"),x.j.ok);refresh();});}
-function saveSettings(id){
-  var env={};$("env-"+id).value.split("\n").forEach(function(line){
-    var i=line.indexOf("=");if(i>0)env[line.slice(0,i).trim()]=line.slice(i+1).trim();});
-  api("/panel/api/servers/"+id+"/settings","POST",
-      {command:$("cmd-"+id).value.trim(),env:env}).then(function(x){
-    msg(x.j.ok?"saved — restart to apply":(x.j.error||"failed"),x.j.ok);refresh();});}
+function power(id,action,btn){
+  var label={start:"Starting…",stop:"Stopping…",restart:"Restarting…"}[action]||"Working…";
+  return withBusy(btn,label,function(){
+  return api("/panel/api/servers/"+id+"/"+action,"POST",{}).then(function(x){
+    msg(x.j.ok?"✓ "+action+" ok":("✗ "+(x.j.error||action+" failed")),x.j.ok);
+    return refresh().then(function(){if(CURRENT===id)loadLog();});});});}
+function delServer(id,btn){if(!confirm("Delete this server? Bot workspace files are deleted."))return;
+  return withBusy(btn,"Deleting…",function(){
+  return api("/panel/api/servers/"+id+"/delete","POST",{}).then(function(x){
+    msg(x.j.ok?"✓ "+(x.j.note||"deleted"):("✗ "+(x.j.error||"delete failed")),x.j.ok);
+    if(CURRENT===id)CURRENT=null;
+    return refresh();});});}
+function saveSettings(id,btn){
+  var cmd=$("cmd-"+id).value.trim(),env={},bad="";
+  if(!cmd)bad="Startup command cannot be empty (e.g. python3 main.py).";
+  $("env-"+id).value.split("\n").forEach(function(line){
+    line=line.trim();if(!line)return;
+    var i=line.indexOf("=");
+    if(i<=0||!/^[A-Za-z_][A-Za-z0-9_]*$/.test(line.slice(0,i).trim()))
+      bad="Env vars must be KEY=value per line (bad line: "+line.slice(0,40)+").";
+    else env[line.slice(0,i).trim()]=line.slice(i+1).trim();});
+  if(bad){fieldErr("cmd-"+id,"seterr-"+id,bad);return;}
+  fieldErr("cmd-"+id,"seterr-"+id,"");
+  return withBusy(btn,"Saving…",function(){
+  return api("/panel/api/servers/"+id+"/settings","POST",
+      {command:cmd,env:env}).then(function(x){
+    msg(x.j.ok?"✓ saved — restart the server to apply":("✗ "+(x.j.error||"save failed")),x.j.ok);
+    return refresh();});});}
 function showGenerated(id,pw){
   if(!pw)return;
   var el=$("genpw-"+id);
   if(el){el.style.display="block";
     el.textContent="Generated SSH password — save it now, shown once:\n"+pw;}
-  else alert("Generated SSH password — save it now, shown once:\n"+pw);
+  else msg("Generated SSH password — save it now, shown once:\n"+pw,true);
 }
-function saveSshPassword(id){
+function saveSshPassword(id,btn){
   var pw=$("pw-"+id).value;
-  if(!pw){msg("enter a password first (min 12 characters)");return;}
-  api("/panel/api/servers/"+id+"/ssh-password","POST",{password:pw}).then(function(x){
-    msg(x.j.ok?"SSH password set — Termius username + password works":(x.j.error||"failed"),x.j.ok);
-    if(x.j.ok)refresh();});}
-function generateSshPassword(id){
-  api("/panel/api/servers/"+id+"/ssh-password","POST",{generate_password:true}).then(function(x){
-    if(x.j.ok){refresh().then(function(){showGenerated(id,x.j.generated_password);});
-      msg("SSH password generated — save it now, shown once",true);}
-    else msg(x.j.error||"failed");});}
-function disableSshPassword(id){
+  if(pw.length<12){fieldErr("pw-"+id,"pwerr-"+id,
+    "SSH password must be at least 12 characters.");$("pw-"+id).focus();return;}
+  fieldErr("pw-"+id,"pwerr-"+id,"");
+  return withBusy(btn,"Setting…",function(){
+  return api("/panel/api/servers/"+id+"/ssh-password","POST",{password:pw}).then(function(x){
+    msg(x.j.ok?"✓ SSH password set — Termius username + password works":("✗ "+(x.j.error||"failed")),x.j.ok);
+    if(x.j.ok)return refresh();});});}
+function generateSshPassword(id,btn){
+  return withBusy(btn,"Generating…",function(){
+  return api("/panel/api/servers/"+id+"/ssh-password","POST",{generate_password:true}).then(function(x){
+    if(x.j.ok){msg("✓ SSH password generated — save it now, shown once",true);
+      return refresh().then(function(){showGenerated(id,x.j.generated_password);});}
+    else msg("✗ "+(x.j.error||"failed"));});});}
+function disableSshPassword(id,btn){
   if(!confirm("Disable password login? SSH key login keeps working."))return;
-  api("/panel/api/servers/"+id+"/ssh-password","POST",{disable_password:true}).then(function(x){
-    msg(x.j.ok?"password login disabled (key only)":(x.j.error||"failed"),x.j.ok);refresh();});}
-function saveKey(id){api("/panel/api/servers/"+id+"/ssh-key","POST",
-  {pubkey:$("key-"+id).value.trim()}).then(function(x){
-    msg(x.j.ok?"SSH key updated":(x.j.error||"failed"),x.j.ok);refresh();});}
-function openServer(id){CURRENT=id;$("consoleCard").style.display="block";$("filesCard").style.display="block";showView("terminal");loadLog();loadFiles("");}
-function loadLog(){if(!CURRENT)return;api("/panel/api/servers/"+CURRENT+"/log").then(function(x){
-  $("console").textContent=(x.j.lines||[]).join("\n")||"(no output yet)";});}
-function loadFiles(path){if(!CURRENT)return;
-  api("/panel/api/servers/"+CURRENT+"/files?path="+encodeURIComponent(path||"")).then(function(x){
-    if(!x.j.ok){msg(x.j.error||"files failed");return;}
+  return withBusy(btn,"Disabling…",function(){
+  return api("/panel/api/servers/"+id+"/ssh-password","POST",{disable_password:true}).then(function(x){
+    msg(x.j.ok?"✓ password login disabled (key only)":("✗ "+(x.j.error||"failed")),x.j.ok);
+    return refresh();});});}
+function saveKey(id,btn){
+  var key=$("key-"+id).value.trim();
+  if(!/^(ssh-|ecdsa-|sk-)/.test(key)){fieldErr("key-"+id,"keyerr-"+id,
+    "Paste a full SSH public key (starts with ssh-ed25519, ssh-rsa, ecdsa-… or sk-…).");
+    $("key-"+id).focus();return;}
+  fieldErr("key-"+id,"keyerr-"+id,"");
+  return withBusy(btn,"Updating…",function(){
+  return api("/panel/api/servers/"+id+"/ssh-key","POST",{pubkey:key}).then(function(x){
+    msg(x.j.ok?"✓ SSH key updated":("✗ "+(x.j.error||"failed")),x.j.ok);
+    return refresh();});});}
+function openServer(id){CURRENT=id;$("consoleCard").style.display="block";$("filesCard").style.display="block";
+  if($("filesHint"))$("filesHint").style.display="none";
+  var sv=(SERVERS||[]).filter(function(x){return x.id===id;})[0];
+  if($("consoleTitle"))$("consoleTitle").textContent="Bot console"+(sv?" · "+sv.name+" ("+sv.status+")":"");
+  showView("terminal");loadLog();loadFiles("");}
+var CONSOLE_CLEARED="";
+function clearConsole(){CONSOLE_CLEARED=$("console").textContent;
+  $("console").textContent="(view cleared — new output will appear here; the log file is untouched)";
+  msg("console view cleared",true);}
+function loadLog(){if(!CURRENT)return Promise.resolve();
+  return api("/panel/api/servers/"+CURRENT+"/log").then(function(x){
+    var text=(x.j.lines||[]).join("\n");
+    if(CONSOLE_CLEARED&&text===CONSOLE_CLEARED)return;
+    CONSOLE_CLEARED="";
+    $("console").textContent=text||"(no output yet — start the server in Hosting, output appears here)";
+    var auto=$("consoleAutoScroll");
+    if(!auto||auto.checked)$("console").scrollTop=$("console").scrollHeight;
+  }).catch(function(){$("console").textContent="(could not load log — check connection, then Refresh log)";});}
+function loadFiles(path){if(!CURRENT)return Promise.resolve();
+  return api("/panel/api/servers/"+CURRENT+"/files?path="+encodeURIComponent(path||"")).then(function(x){
+    if(!x.j.ok){$("files").innerHTML=emptyHtml("Could not load files",
+      x.j.error||"files failed","<button class='btn' onclick=\"loadFiles('')\">Retry</button>");
+      msg("✗ "+(x.j.error||"files failed"));return;}
     var html="<div class='sub'>/"+esc(x.j.path==="."?"":x.j.path)+"</div>";
+    if(!(x.j.entries||[]).length)
+      html+=emptyHtml("This folder is empty",
+        "Save a file below (e.g. main.py) or Upload ≤1MB, then Start the server in Hosting.");
     (x.j.entries||[]).forEach(function(e){
       html+="<div class='row'><span class='mono'>"+(e.dir?"📁 ":"")+esc(e.name)+
         " <span class='sub'>"+(e.dir?"":fmtBytes(e.size))+"</span></span><span>"+
         (e.dir?"<button class='btn' onclick=\"loadFiles('"+esc(e.path)+"')\">Open</button>"
               :"<button class='btn' onclick=\"readFile('"+esc(e.path)+"')\">Edit</button>")+
-        " <button class='btn danger' onclick=\"delFile('"+esc(e.path)+"')\">Delete</button></span></div>";});
-    $("files").innerHTML=html;});}
+        " <button class='btn danger' onclick=\"delFile('"+esc(e.path)+"',this)\">Delete</button></span></div>";});
+    $("files").innerHTML=html;}).catch(function(){
+    $("files").innerHTML=emptyHtml("Could not load files","Network error.",
+      "<button class='btn' onclick=\"loadFiles('')\">Retry</button>");});}
 function readFile(path){api("/panel/api/servers/"+CURRENT+"/files/read?path="+encodeURIComponent(path))
   .then(function(x){if(!x.j.ok){msg(x.j.error||"read failed");return;}
     $("filePath").value=path;$("fileContent").value=x.j.content;});}
-function writeFile(){api("/panel/api/servers/"+CURRENT+"/files/write","POST",
-  {path:$("filePath").value.trim(),content:$("fileContent").value}).then(function(x){
-    msg(x.j.ok?"file saved":(x.j.error||"failed"),x.j.ok);loadFiles("");refresh();});}
+function writeFile(btn){
+  if(!CURRENT){msg("pick a bot server in Hosting first");return;}
+  var path=$("filePath").value.trim();
+  if(!path){fieldErr("filePath","fileErr","Enter a file path first (e.g. main.py).");
+    $("filePath").focus();return;}
+  fieldErr("filePath","fileErr","");
+  return withBusy(btn,"Saving…",function(){
+  return api("/panel/api/servers/"+CURRENT+"/files/write","POST",
+    {path:path,content:$("fileContent").value}).then(function(x){
+    msg(x.j.ok?"✓ file saved: "+path:("✗ "+(x.j.error||"save failed")),x.j.ok);
+    return loadFiles("").then(function(){return refresh();});});});}
 function uploadFile(input){var f=input.files[0];if(!f)return;
-  if(f.size>1048576){msg("file too large (max 1 MB)");return;}
+  if(f.size>1048576){msg("✗ file too large (max 1 MB) — nothing uploaded");input.value="";return;}
+  msg("uploading "+f.name+"…",true);
   var reader=new FileReader();
   reader.onload=function(){var b64=String(reader.result).split(",")[1];
     api("/panel/api/servers/"+CURRENT+"/files/upload","POST",
         {path:f.name,content_b64:b64}).then(function(x){
-      msg(x.j.ok?"uploaded":(x.j.error||"failed"),x.j.ok);loadFiles("");refresh();});};
+      msg(x.j.ok?"✓ uploaded "+f.name:("✗ "+(x.j.error||"upload failed")),x.j.ok);
+      input.value="";loadFiles("");refresh();});};
   reader.readAsDataURL(f);}
-function delFile(path){if(!confirm("Delete "+path+"?"))return;
-  api("/panel/api/servers/"+CURRENT+"/files/delete","POST",{path:path}).then(function(x){
-    msg(x.j.ok?"deleted":(x.j.error||"failed"),x.j.ok);loadFiles("");});}
+function delFile(path,btn){if(!confirm("Delete "+path+"?"))return;
+  return withBusy(btn,"Deleting…",function(){
+  return api("/panel/api/servers/"+CURRENT+"/files/delete","POST",{path:path}).then(function(x){
+    msg(x.j.ok?"✓ deleted "+path:("✗ "+(x.j.error||"delete failed")),x.j.ok);
+    return loadFiles("");});});}
 
 var VIEW="monitor",MON_HIST={cpu:[],mem:[],down:[],up:[]},SEL_PID=null,MON_TIMER=null;
+var PROCS=[],PROC_SORT={key:"cpu_percent",dir:-1},VIEW_SHOWN=false;
 function showView(name){
   VIEW=name;
   ["terminal","files","hosting","monitor"].forEach(function(v){
     var el=$("view-"+v);if(el)el.classList.toggle("active",v===name);
-    var b=$("nav-"+v);if(b)b.classList.toggle("active",v===name);
+    var b=$("nav-"+v);if(b){b.classList.toggle("active",v===name);
+      if(v===name)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");}
   });
   var titles={terminal:"Terminal",files:"File Explorer",hosting:"Hosting",monitor:"Monitor"};
-  if($("viewTitle"))$("viewTitle").textContent=titles[name]||name;
+  if($("viewTitle")){$("viewTitle").textContent=titles[name]||name;
+    if(VIEW_SHOWN)$("viewTitle").focus({preventScroll:true});}
+  VIEW_SHOWN=true;
   if(name==="monitor")loadMonitor();
   if(name==="terminal")renderTerminal();
 }
-function copyText(t,label){
-  if(navigator.clipboard&&navigator.clipboard.writeText){
-    navigator.clipboard.writeText(t).then(function(){msg((label||"copied")+" ✓",true);},
-      function(){msg("copy failed");});
-  }else msg("copy unavailable");
+function copyText(t,label,btn){
+  function ok(){msg("✓ "+(label||"copied"),true);
+    if(btn){var orig=btn.textContent;btn.textContent="Copied ✓";
+      setTimeout(function(){btn.textContent=orig;},1600);}}
+  function fallback(){
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(t).then(ok,function(){msg("✗ copy failed — select the text and copy manually");});
+    }else{
+      var ta=document.createElement("textarea");ta.value=t;ta.style.position="fixed";ta.style.opacity="0";
+      document.body.appendChild(ta);ta.select();
+      try{if(document.execCommand("copy"))ok();else msg("✗ copy unavailable — select the text and copy manually");}
+      catch(e){msg("✗ copy unavailable — select the text and copy manually");}
+      ta.remove();
+    }}
+  try{
+    if(window.gwCopy){
+      var name=String(label||"copied").replace(/ copied$/,"");
+      return window.gwCopy(t,name,btn).then(function(doneOk){
+        var m=$("msg");if(m){m.textContent=doneOk?"✓ "+(label||"copied"):"✗ copy failed";
+          m.className="msg "+(doneOk?"ok":"err");}});
+    }
+  }catch(e){}
+  fallback();
+}
+function termiusSteps(t){
+  return "<ol class='connsteps'>"+
+    "<li>Open <b>Termius</b> → <b>+</b> → <b>New Host</b>.</li>"+
+    "<li>Host: <code>"+esc(t.host)+"</code> · Port: <code>"+esc(t.port)+"</code></li>"+
+    "<li>Username: <code>"+esc(t.username)+"</code></li>"+
+    "<li>Password: your <b>SSH password</b> (set in Hosting) — or add your <b>SSH key</b> under Keys and select it.</li>"+
+    "<li><b>Save</b>, tap the host to connect, and accept the fingerprint the first time.</li></ol>";
+}
+function refreshRelay(btn){
+  return withBusy(btn,"Checking relay…",function(){
+    return refresh().then(function(){
+      var ready=(SERVERS||[]).some(function(x){return x.type==="ssh-vps"&&x.connect&&
+        x.connect.termius&&x.connect.termius.host;})||
+        (VPS_ORDERS||[]).some(function(o){return o.termius&&o.termius.host;});
+      msg(ready?"✓ relay live — Termius host/port below are ready"
+               :"relay endpoint not ready yet — wait a few seconds and refresh again",ready);
+    });});
 }
 function renderTerminal(){
   var el=$("termConnect");if(!el)return;
@@ -2212,51 +2525,128 @@ function renderTerminal(){
     var t=(sv.connect||{}).termius||{};
     if(t.host&&t.port){
       var cmd="ssh -p "+t.port+" "+t.username+"@"+t.host;
-      html+="<div class='card' style='margin-top:0'><h2>"+esc(sv.name)+" · Termius</h2>"+
+      html+="<div class='card' style='margin-top:0'><div class='row'><h2 style='margin:0'>"+
+        esc(sv.name)+" · Termius</h2><span class='tag ok'>● Relay live</span></div>"+
+        "<div class='relayline'>Public relay endpoint is up — connect from anywhere, no Tailscale/cloudflared app.</div>"+
+        termiusSteps(t)+
         "<pre>Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+
         "\nAuth: SSH password or key\n\n"+esc(cmd)+"</pre>"+
         "<div class='row' style='justify-content:flex-start'>"+
-        "<button class='btn pr' onclick=\"copyText('"+esc(t.host)+"','host copied')\">Copy host</button>"+
-        "<button class='btn' onclick=\"copyText('"+esc(String(t.port))+"','port copied')\">Copy port</button>"+
-        "<button class='btn' onclick=\"copyText('"+esc(cmd)+"','ssh command copied')\">Copy ssh command</button></div></div>";
+        "<button class='btn pr' onclick=\"copyServerConn('"+esc(sv.id)+"',this)\">Copy all connection details</button>"+
+        "<button class='btn' onclick=\"copyText('"+esc(t.host)+"','host copied',this)\">Copy host</button>"+
+        "<button class='btn' onclick=\"copyText('"+esc(String(t.port))+"','port copied',this)\">Copy port</button>"+
+        "<button class='btn' onclick=\"copyText('"+esc(cmd)+"','ssh command copied',this)\">Copy ssh command</button>"+
+        "<button class='btn' onclick=\"refreshRelay(this)\">Refresh relay</button></div></div>";
     }else{
-      html+="<div class='card sub' style='margin-top:0'>"+esc(sv.name)+": public endpoint starting… refresh in a few seconds.</div>";
+      html+="<div class='card' style='margin-top:0'><div class='row'><h2 style='margin:0'>"+
+        esc(sv.name)+" · Termius</h2><span class='tag'>◐ Relay starting</span></div>"+
+        "<div class='relayline'>Public endpoint starting… it usually appears within a few seconds. "+
+        "Meanwhile the tailnet / cloudflared fallbacks are in Hosting.</div>"+
+        "<button class='btn pr' onclick=\"refreshRelay(this)\">Refresh relay status</button></div>";
     }
   });
   (VPS_ORDERS||[]).forEach(function(o){
     if(o.termius){
       var cmd="ssh -p "+o.termius.port+" "+o.termius.username+"@"+o.termius.host;
-      html+="<div class='card' style='margin-top:0'><h2>"+esc(o.label||o.plan)+" dedicated · Termius</h2>"+
+      html+="<div class='card' style='margin-top:0'><div class='row'><h2 style='margin:0'>"+
+        esc(o.label||o.plan)+" dedicated · Termius</h2>"+statusBadge(o.status)+"</div>"+
+        (o.expires_at?"<div class='relayline'>"+esc(expiryText(o.expires_at,"VPS"))+"</div>":"")+
+        termiusSteps(o.termius)+
         "<pre>Host: "+esc(o.termius.host)+"\nPort: "+esc(o.termius.port)+"\nUsername: "+esc(o.termius.username)+"\n\n"+esc(cmd)+"</pre>"+
-        "<button class='btn pr' onclick=\"copyText('"+esc(cmd)+"','ssh command copied')\">Copy ssh command</button></div>";
+        "<div class='row' style='justify-content:flex-start'>"+
+        "<button class='btn pr' onclick=\"copyOrderConn('"+esc(o.id)+"',this)\">Copy all connection details</button>"+
+        "<button class='btn' onclick=\"copyText('"+esc(cmd)+"','ssh command copied',this)\">Copy ssh command</button>"+
+        "<button class='btn' onclick=\"refreshRelay(this)\">Refresh relay</button></div></div>";
     }
   });
-  el.innerHTML=html||"<div class='card sub' style='margin-top:0'>No SSH VPS yet — create one in Hosting, then connect here with Termius (host / port / username / password or key). Bot console below.</div>";
+  el.innerHTML=html||"<div class='card' style='margin-top:0'>"+emptyHtml("No SSH VPS yet",
+    "Create an SSH VPS (or buy a dedicated VPS) in Hosting — then connect here with Termius: host, port, username, password or key. Bot console is below once you open a bot server.",
+    "<button class='btn pr' onclick=\"showView('hosting')\">Go to Hosting</button>")+"</div>";
 }
-function drawGraph(id,data,color,maxV){
+function smooth(data,win){win=win||3;return data.map(function(_,i){
+  var a=data.slice(Math.max(0,i-win+1),i+1);
+  return a.reduce(function(x,y){return x+y;},0)/a.length;});}
+function graphMeta(id,data,unit){
+  var el=$(id);if(!el)return;
+  if(!data.length){el.innerHTML="<span>min –</span><span>now –</span><span>max –</span>";return;}
+  var f=function(v){return (Math.round(v*10)/10)+unit;};
+  el.innerHTML="<span>min "+f(Math.min.apply(null,data))+"</span>"+
+    "<span>now "+f(data[data.length-1])+"</span>"+
+    "<span>max "+f(Math.max.apply(null,data))+"</span>"+
+    "<span>last ~"+(data.length*2)+"s → now</span>";
+}
+function drawGraph(id,data,color,maxV,unit){
   var c=$(id);if(!c)return;
-  var dpr=window.devicePixelRatio||1,w=c.clientWidth||300,h=74;
+  var dpr=window.devicePixelRatio||1,w=c.clientWidth||300,h=88,padL=34,padB=14;
   c.width=w*dpr;c.height=h*dpr;
   var x=c.getContext("2d");x.scale(dpr,dpr);x.clearRect(0,0,w,h);
-  if(data.length<2)return;
-  var max=maxV||Math.max.apply(null,data.concat([1]))*1.2;
+  var max=maxV||Math.max.apply(null,(data.length?data:[1]).concat([1]))*1.2;
+  var iw=w-padL-6,ih=h-padB-8;
+  x.font="10px monospace";x.fillStyle="#8aa79a";x.strokeStyle="rgba(138,167,154,.18)";
+  [0,0.5,1].forEach(function(fr){
+    var py=4+ih*(1-fr);
+    x.beginPath();x.moveTo(padL,py);x.lineTo(padL+iw,py);x.stroke();
+    x.fillText(String(Math.round(max*fr))+(unit||""),2,py+3);});
+  x.fillText("-60s",padL,h-2);x.fillText("now",padL+iw-22,h-2);
+  if(data.length<2){x.fillText("collecting…",padL+8,4+ih/2);return;}
+  var pts=smooth(data,3);
   x.beginPath();
-  data.forEach(function(v,i){
-    var px=i/(Math.max(data.length-1,29))*w;
-    var py=h-4-(Math.min(v,max)/max)*(h-10);
+  pts.forEach(function(v,i){
+    var px=padL+i/(Math.max(pts.length-1,29))*iw;
+    var py=4+ih-(Math.min(v,max)/max)*ih;
     if(i===0)x.moveTo(px,py);else x.lineTo(px,py);
   });
   x.strokeStyle=color;x.lineWidth=1.8;x.stroke();
-  x.lineTo((data.length-1)/Math.max(data.length-1,29)*w,h);x.lineTo(0,h);x.closePath();
+  var lastX=padL+(pts.length-1)/Math.max(pts.length-1,29)*iw;
+  x.lineTo(lastX,4+ih);x.lineTo(padL,4+ih);x.closePath();
   x.fillStyle=color+"22";x.fill();
 }
 function fmtGB(bytes){return (bytes/1073741824).toFixed(1)+" GB";}
+var MON_BUSY=false;
+function renderProcesses(){
+  var q=($("procSearch")?$("procSearch").value:"").trim().toLowerCase();
+  var rows=PROCS.filter(function(pr){
+    return !q||String(pr.pid).indexOf(q)>=0||(pr.user||"").toLowerCase().indexOf(q)>=0||
+      (pr.command||"").toLowerCase().indexOf(q)>=0;});
+  var k=PROC_SORT.key,dir=PROC_SORT.dir;
+  rows=rows.slice().sort(function(a,b){return ((+a[k]||0)-(+b[k]||0))*dir;});
+  document.querySelectorAll("[data-sort]").forEach(function(b){
+    var on=b.getAttribute("data-sort")===k;
+    b.textContent=b.getAttribute("data-label")+(on?(dir<0?" ↓":" ↑"):"");
+    b.closest("th").setAttribute("aria-sort",on?(dir<0?"descending":"ascending"):"none");});
+  $("procBody").innerHTML=rows.map(function(pr){
+    return "<tr data-pid='"+pr.pid+"' class='"+(SEL_PID===pr.pid?"sel":"")+
+      "' tabindex='0' onclick='selectPid("+pr.pid+")' onkeydown='if(event.key===\"Enter\")selectPid("+pr.pid+")'>"+
+      "<td>"+pr.pid+"</td><td>"+esc(pr.user)+"</td><td>"+pr.cpu_percent+"</td><td>"+
+      pr.mem_percent+"</td><td>"+fmtBytes(pr.rss_bytes)+"</td><td>"+esc(pr.command)+"</td></tr>";
+  }).join("")||"<tr><td colspan='6'>"+(q?"No processes match “"+esc(q)+"” — clear the search to see all.":
+    "No processes reported right now.")+"</td></tr>";
+  if($("procCount"))$("procCount").textContent=rows.length+" of "+PROCS.length+" processes";
+}
+function sortProcesses(key){
+  if(PROC_SORT.key===key)PROC_SORT.dir*=-1;
+  else PROC_SORT={key:key,dir:key==="pid"?1:-1};
+  renderProcesses();
+}
 function loadMonitor(){
+  if(MON_BUSY)return Promise.resolve();
+  MON_BUSY=true;
   return api("/panel/api/monitor").then(function(x){
+    MON_BUSY=false;
     if(x.s===401){location.href="/login";return;}
-    if(!x.j.ok)return;
+    if(!x.j.ok)throw new Error(x.j.error||("HTTP "+x.s));
     var d=x.j;
-    var alloc=d.allocated||{},specsLbl=d.shared_host?"host shared":"allocated";
+    if($("monError"))$("monError").style.display="none";
+    if($("monUpdated"))$("monUpdated").textContent=
+      "Updated "+new Date().toLocaleTimeString()+" · refreshes every 2s (pauses in background tab)";
+    var alloc=d.allocated||{},specsLbl=d.specs_label||(d.shared_host?"host shared":"allocated");
+    if($("monAlloc"))$("monAlloc").innerHTML=
+      "<b>"+esc(d.plan_name?("Plan: "+d.plan_name):"This instance")+"</b> · "+esc(specsLbl)+
+      (d.shared_host?" — CPU/RAM shown are the shared host, not a dedicated slice."
+                    :" — percentages are of your allocated specs.")+
+      (ME?"<br>Panel plan: "+esc(ME.plan_label)+" · "+ME.servers_used+
+        (ME.is_owner?" servers (unlimited)":"/"+ME.limits.servers+" servers")+
+        " · storage quota "+ME.limits.quota_mb+" MB":"");
     $("monSystem").innerHTML=esc(d.system.os)+"<div class='statsub'>"+esc(d.system.hostname)+" · "+esc(d.system.kernel)+
       (d.plan_name?"<br>Plan: "+esc(d.plan_name):"")+" · "+esc(specsLbl)+"</div>";
     $("monCpuCard").innerHTML=esc(d.cpu.model)+"<div class='statsub'>"+esc(d.cpu.cores)+
@@ -2274,18 +2664,21 @@ function loadMonitor(){
     [["cpu",d.cpu.percent],["mem",d.memory.percent],
      ["down",d.network.down_kbps],["up",d.network.up_kbps]].forEach(function(kv){
       MON_HIST[kv[0]].push(kv[1]);if(MON_HIST[kv[0]].length>30)MON_HIST[kv[0]].shift();});
-    drawGraph("graphCpu",MON_HIST.cpu,"#22c55e",100);
-    drawGraph("graphMem",MON_HIST.mem,"#4edea3",100);
-    drawGraph("graphNet",MON_HIST.down,"#38bdf8");
-    var rows="";
-    (d.processes||[]).forEach(function(pr){
-      rows+="<tr data-pid='"+pr.pid+"' class='"+(SEL_PID===pr.pid?"sel":"")+
-        "' onclick='selectPid("+pr.pid+")'><td>"+pr.pid+"</td><td>"+esc(pr.user)+
-        "</td><td>"+pr.cpu_percent+"</td><td>"+pr.mem_percent+"</td><td>"+
-        fmtBytes(pr.rss_bytes)+"</td><td>"+esc(pr.command)+"</td></tr>";
-    });
-    $("procBody").innerHTML=rows||"<tr><td colspan='6'>no processes</td></tr>";
-  }).catch(function(){});
+    drawGraph("graphCpu",MON_HIST.cpu,"#22c55e",100,"%");
+    drawGraph("graphMem",MON_HIST.mem,"#4edea3",100,"%");
+    drawGraph("graphNet",MON_HIST.down,"#38bdf8",null,"");
+    graphMeta("graphCpuMeta",MON_HIST.cpu,"%");
+    graphMeta("graphMemMeta",MON_HIST.mem,"%");
+    graphMeta("graphNetMeta",MON_HIST.down," KB/s ↓");
+    PROCS=d.processes||[];
+    renderProcesses();
+  }).catch(function(e){
+    MON_BUSY=false;
+    if($("monError")){$("monError").style.display="block";
+      $("monErrorText").textContent="Monitor unavailable ("+(e&&e.message?e.message:"network error")+
+        ") — graphs keep the last values. ";}
+    if($("monUpdated"))$("monUpdated").textContent="Last update failed "+new Date().toLocaleTimeString();
+  });
 }
 function selectPid(pid){
   SEL_PID=pid;
@@ -2293,13 +2686,14 @@ function selectPid(pid){
     tr.classList.toggle("sel",+tr.getAttribute("data-pid")===pid);});
   $("endProcBtn").textContent="End process "+pid;
 }
-function endProcess(){
-  if(!SEL_PID){msg("select a process row first");return;}
+function endProcess(btn){
+  if(!SEL_PID){msg("select a process row first, then End process");return;}
   if(!confirm("End process "+SEL_PID+"? (SIGTERM)"))return;
-  api("/panel/api/monitor/kill","POST",{pid:SEL_PID}).then(function(x){
-    msg(x.j.ok?x.j.message:(x.j.error||"failed"),x.j.ok);
-    if(x.j.ok)SEL_PID=null;
-    loadMonitor();});
+  return withBusy(btn,"Ending…",function(){
+  return api("/panel/api/monitor/kill","POST",{pid:SEL_PID}).then(function(x){
+    msg(x.j.ok?"✓ "+x.j.message:("✗ "+(x.j.error||"could not end process")),x.j.ok);
+    if(x.j.ok){SEL_PID=null;$("endProcBtn").textContent="End process";}
+    return loadMonitor();});});
 }
 document.addEventListener("DOMContentLoaded",function(){
   refresh();
@@ -2310,20 +2704,43 @@ document.addEventListener("DOMContentLoaded",function(){
       if($("cPw").value)body.password=$("cPw").value;
       if($("cGenPw").checked)body.generate_password=true;
     }
-    api("/panel/api/servers","POST",body).then(function(x){
+    var valid=true;
+    if(!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(body.name)){
+      fieldErr("cName","cNameErr","Server name: lowercase letters, digits, _ or - (start with a letter/digit).");valid=false;}
+    else fieldErr("cName","cNameErr","");
+    if(body.type==="ssh-vps"&&body.password&&body.password.length<12){
+      fieldErr("cPw","cAuthErr","SSH password must be at least 12 characters.");valid=false;}
+    else if(body.type==="ssh-vps"&&!body.pubkey&&!body.password&&!body.generate_password){
+      fieldErr("cPw","cAuthErr","Add an SSH public key, set a password (min 12 chars), or tick Generate.");valid=false;}
+    else fieldErr("cPw","cAuthErr","");
+    if(!valid){msg("fix the highlighted fields, then create again");return;}
+    withBusy($("createBtn"),"Creating…",function(){
+    return api("/panel/api/servers","POST",body).then(function(x){
       if(x.j.ok&&x.j.generated_password){
         var out=$("cGenPwOut");out.style.display="block";
         out.textContent="Generated SSH password — save it now, shown once:\n"+x.j.generated_password;
       }
-      msg(x.j.ok?"server created":(x.j.error||"failed"),x.j.ok);refresh();});});
+      if(x.j.ok){msg("✓ server created: "+body.name+" ("+body.type+")",true);
+        $("cName").value="";$("cPw").value="";$("cKey").value="";}
+      else msg("✗ "+(x.j.error||"create failed"));
+      return refresh();});});});
   $("cType").addEventListener("change",function(){
     $("keyWrap").style.display=$("cType").value==="ssh-vps"?"block":"none";
     $("tplWrap").style.display=$("cType").value==="bot"?"block":"none";});
+  ["vpsPlan","vpsDisk","vpsUser"].forEach(function(id){
+    var el=$(id);if(el){el.addEventListener("change",updateBuySummary);
+      el.addEventListener("input",updateBuySummary);}});
+  if($("procSearch"))$("procSearch").addEventListener("input",renderProcesses);
   $("logout").addEventListener("click",function(){
-    api("/panel/api/logout","POST",{}).then(function(){location.href="/";});});
+    withBusy($("logout"),"Disconnecting…",function(){
+      return api("/panel/api/logout","POST",{}).then(function(){location.href="/";});});});
   showView("monitor");
-  setInterval(function(){refresh();if(CURRENT)loadLog();},10000);
-  setInterval(function(){if(VIEW==="monitor")loadMonitor();},2000);
+  /* Pause polling in background tabs; resume immediately on return. */
+  setInterval(function(){if(document.hidden)return;refresh();if(CURRENT)loadLog();},10000);
+  setInterval(function(){if(document.hidden)return;if(VIEW==="monitor")loadMonitor();},2000);
+  document.addEventListener("visibilitychange",function(){
+    if(document.hidden)return;
+    refresh();if(VIEW==="monitor")loadMonitor();if(CURRENT)loadLog();});
 });
 """
 
@@ -2334,6 +2751,7 @@ def render_dashboard() -> str:
         f"{'Free' if p['price_usd'] == 0 else '$' + str(p['price_usd']) + '/30 days'} · "
         f"{p['servers']} server(s) · {p['quota_mb']} MB</div>" for p in PLANS.values())
     body = f"""
+<style>{PANEL_EXTRA_CSS}</style>
 <div class="studio">
 <aside class="sidebar">
   <div class="brand">COMMANDOR<br><span>VPS STUDIO</span></div>
@@ -2349,12 +2767,17 @@ def render_dashboard() -> str:
   </div>
 </aside>
 <main class="main">
-<div class="topbar"><h1 id="viewTitle">Monitor</h1><span class="online"><i></i>Online</span></div>
+<div class="topbar"><h1 id="viewTitle" tabindex="-1">Monitor</h1><span class="online"><i></i>Online</span></div>
 <div class="sub" id="who">loading…</div>
 <div class="sub" id="usage"></div>
-<div id="msg" class="msg"></div>
+<div class="usagebars" id="usageBars" aria-label="Plan usage"></div>
+<div id="msg" class="msg" role="status" aria-live="polite"></div>
 
 <section class="view active" id="view-monitor">
+  <div class="card" style="margin-top:16px"><div id="monAlloc">loading allocated specs…</div>
+  <div class="sub" id="monUpdated">loading…</div>
+  <div id="monError" style="display:none;margin-top:8px"><span id="monErrorText" style="color:#fecaca"></span>
+  <button class="btn" onclick="loadMonitor()">Retry monitor</button></div></div>
   <div class="statgrid">
     <div class="statcard"><div class="statlabel">System</div><div class="statvalue" id="monSystem">…</div></div>
     <div class="statcard"><div class="statlabel">CPU</div><div class="statvalue" id="monCpuCard">…</div></div>
@@ -2363,34 +2786,41 @@ def render_dashboard() -> str:
     <div class="statcard"><div class="statlabel">Uptime / Load</div><div class="statvalue" id="monUptime">…</div></div>
   </div>
   <div class="graphgrid">
-    <div class="graphcard"><div class="statlabel">CPU usage</div><div class="bigmetric" id="monCpuBig">…</div><canvas id="graphCpu"></canvas></div>
-    <div class="graphcard"><div class="statlabel">Memory usage</div><div class="bigmetric" id="monMemBig">…</div><canvas id="graphMem"></canvas></div>
-    <div class="graphcard"><div class="statlabel">Network (down + up)</div><div class="bigmetric" id="monNetBig">…</div><canvas id="graphNet"></canvas></div>
+    <div class="graphcard"><div class="statlabel">CPU usage (% of allocated, smoothed)</div><div class="bigmetric" id="monCpuBig">…</div><canvas id="graphCpu" role="img" aria-label="CPU usage graph, percent"></canvas><div class="graphmeta" id="graphCpuMeta"></div></div>
+    <div class="graphcard"><div class="statlabel">Memory usage (% , smoothed)</div><div class="bigmetric" id="monMemBig">…</div><canvas id="graphMem" role="img" aria-label="Memory usage graph, percent"></canvas><div class="graphmeta" id="graphMemMeta"></div></div>
+    <div class="graphcard"><div class="statlabel">Network down (KB/s, smoothed)</div><div class="bigmetric" id="monNetBig">…</div><canvas id="graphNet" role="img" aria-label="Network download graph, kilobytes per second"></canvas><div class="graphmeta" id="graphNetMeta"></div></div>
   </div>
   <div class="card"><div class="row"><h2 style="margin:0">Processes</h2>
-  <button class="btn danger" id="endProcBtn" onclick="endProcess()">End process</button></div>
-  <div class="sub">Live from /proc, sorted by CPU. Select a row, then End process.
+  <button class="btn danger" id="endProcBtn" onclick="endProcess(this)">End process</button></div>
+  <div class="sub">Live from /proc. Click PID / CPU % / Mem % headers to sort. Select a row, then End process.
   Normal users can end only their own processes; owner can end any non-critical process.</div>
+  <label for="procSearch">Search processes</label>
+  <input class="inp" id="procSearch" type="search" placeholder="PID, user or command…" autocomplete="off">
+  <div class="sub" id="procCount" style="margin:6px 0"></div>
   <div class="procwrap"><table class="proc"><thead><tr>
-  <th>PID</th><th>User</th><th>CPU %</th><th>Mem %</th><th>RAM</th><th>Command</th>
+  <th><button class="sortbtn" data-sort="pid" data-label="PID" onclick="sortProcesses('pid')">PID</button></th><th>User</th><th><button class="sortbtn" data-sort="cpu_percent" data-label="CPU %" onclick="sortProcesses('cpu_percent')">CPU %</button></th><th><button class="sortbtn" data-sort="mem_percent" data-label="Mem %" onclick="sortProcesses('mem_percent')">Mem %</button></th><th>RAM</th><th>Command</th>
   </tr></thead><tbody id="procBody"><tr><td colspan="6">loading…</td></tr></tbody></table></div></div>
 </section>
 
 <section class="view" id="view-terminal">
   <div class="grid" id="termConnect" style="margin-top:16px"></div>
-  <div class="card" id="consoleCard" style="display:none"><h2>Bot console</h2>
-  <pre id="console">(select a bot server in Hosting → Console &amp; files)</pre>
+  <div class="card" id="consoleCard" style="display:none"><h2 id="consoleTitle">Bot console</h2>
+  <pre id="console" tabindex="0" aria-label="Bot console output">(select a bot server in Hosting → Console &amp; files)</pre>
+  <div class="row" style="justify-content:flex-start">
   <button class="btn" onclick="loadLog()">Refresh log</button>
+  <button class="btn" onclick="clearConsole()">Clear view</button>
+  <label style="margin:0;text-transform:none;letter-spacing:0"><input type="checkbox" id="consoleAutoScroll" checked> Auto-scroll</label></div>
   <div class="sub" style="margin-top:8px">Live bot output. Start/stop/restart and startup command/env vars are in Hosting.</div></div>
 </section>
 
 <section class="view" id="view-files">
   <div class="card" id="filesCard" style="display:none"><h2>File Explorer</h2>
   <div id="files"></div>
-  <label>File path</label><input class="inp mono" id="filePath" placeholder="main.py">
+  <label>File path</label><input class="inp mono" id="filePath" placeholder="main.py" aria-describedby="fileErr">
+  <div class="field-err" id="fileErr" role="alert"></div>
   <label>Content</label><textarea class="inp mono" id="fileContent" style="min-height:180px"></textarea>
   <div class="row" style="justify-content:flex-start;margin-top:10px">
-  <button class="btn pr" onclick="writeFile()">Save file</button>
+  <button class="btn pr" onclick="writeFile(this)">Save file</button>
   <label class="btn" style="margin:0;text-transform:none;letter-spacing:0">Upload ≤1MB
   <input type="file" style="display:none" onchange="uploadFile(this)"></label></div></div>
   <div class="card sub" id="filesHint">Pick a bot server in Hosting → Console &amp; files, then edit its files here.</div>
@@ -2404,20 +2834,25 @@ Payment is manual — see payment info in Plans below.</div>
 <div class="grid" id="vpsCards" style="margin-top:14px"></div>
 <label>Specs</label><select class="inp" id="vpsPlan"></select>
 <label>Disk</label><select class="inp" id="vpsDisk"></select>
-<label>SSH username</label><input class="inp" id="vpsUser" pattern="[a-z_][a-z0-9_-]{{0,31}}">
+<label>SSH username</label><input class="inp" id="vpsUser" pattern="[a-z_][a-z0-9_-]{{0,31}}" aria-describedby="vpsUserErr">
+<div class="field-err" id="vpsUserErr" role="alert"></div>
 <label>SSH public key (optional if password set)</label>
 <textarea class="inp mono" id="vpsKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea>
 <label>SSH password (optional if key set, min 12 characters)</label>
-<input class="inp" type="password" id="vpsPw" autocomplete="new-password" placeholder="strong SSH password">
+<input class="inp" type="password" id="vpsPw" autocomplete="new-password" placeholder="strong SSH password" aria-describedby="vpsAuthErr">
+<div class="field-err" id="vpsAuthErr" role="alert"></div>
 <label style="text-transform:none;letter-spacing:0"><input type="checkbox" id="vpsGenPw">
 Generate a password for me (shown once)</label>
 <pre class="mono" id="vpsGenPwOut" style="display:none"></pre>
-<div style="margin-top:14px"><button class="btn pr" onclick="buyVps()">Buy VPS</button></div>
+<div class="buysummary" id="vpsBuySummary" aria-live="polite"><b>Order summary</b>
+<div class="sub">Choose specs above — price and disk update here before you confirm.</div></div>
+<div style="margin-top:14px"><button class="btn pr" id="vpsBuyBtn" onclick="buyVps(this)">Buy VPS</button></div>
 <h2 style="margin-top:22px">My dedicated VPS</h2>
 <div id="vpsOrders"></div></div>
 <div class="card"><h2>Create server</h2>
-<form id="createForm">
-  <label>Server name</label><input class="inp" id="cName" pattern="[a-z0-9][a-z0-9_-]{{0,31}}" required placeholder="my-bot">
+<form id="createForm" novalidate>
+  <label>Server name</label><input class="inp" id="cName" pattern="[a-z0-9][a-z0-9_-]{{0,31}}" required placeholder="my-bot" aria-describedby="cNameErr">
+  <div class="field-err" id="cNameErr" role="alert"></div>
   <label>Type</label>
   <select class="inp" id="cType"><option value="bot">Bot server</option>
   <option value="ssh-vps">SSH VPS</option></select>
@@ -2430,16 +2865,17 @@ Generate a password for me (shown once)</label>
   <label>SSH public key (optional if password set)</label>
   <textarea class="inp mono" id="cKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea>
   <label>SSH password (optional if key set, min 12 characters)</label>
-  <input class="inp" type="password" id="cPw" autocomplete="new-password" placeholder="strong SSH password">
+  <input class="inp" type="password" id="cPw" autocomplete="new-password" placeholder="strong SSH password" aria-describedby="cAuthErr">
+  <div class="field-err" id="cAuthErr" role="alert"></div>
   <label style="text-transform:none;letter-spacing:0"><input type="checkbox" id="cGenPw">
   Generate a password for me (shown once)</label>
   <pre class="mono" id="cGenPwOut" style="display:none"></pre></div>
-  <div style="margin-top:14px"><button class="btn pr" type="submit">Create server</button></div>
+  <div style="margin-top:14px"><button class="btn pr" id="createBtn" type="submit">Create server</button></div>
 </form></div>
 <div class="card" id="plansCard"><h2>Plans & upgrade</h2>{plan_rows}<div class="sub" id="payInfo" style="margin-top:8px"></div></div>
 <div class="card"><h2>Security · Two-factor authentication (2FA)</h2>
 <div class="sub" id="twofaStatus">loading…</div>
-<div style="margin-top:12px"><button class="btn pr" id="twofaSetupBtn" onclick="setup2fa()">Set up 2FA</button></div>
+<div style="margin-top:12px"><button class="btn pr" id="twofaSetupBtn" onclick="setup2fa(this)">Set up 2FA</button></div>
 <div id="twofaSetup" style="display:none;margin-top:14px">
   <div id="twofaQr"></div>
   <label>Secret (manual entry, shown once)</label>
@@ -2447,23 +2883,25 @@ Generate a password for me (shown once)</label>
   <label>otpauth URI</label>
   <pre id="twofaUri" class="mono" style="word-break:break-all;white-space:pre-wrap"></pre>
   <label>Code from your authenticator app</label>
-  <input class="inp" id="twofaEnableCode" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
-  <div style="margin-top:10px"><button class="btn pr" onclick="enable2fa()">Enable 2FA</button></div>
+  <input class="inp" id="twofaEnableCode" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" aria-describedby="twofaEnableErr">
+  <div class="field-err" id="twofaEnableErr" role="alert"></div>
+  <div style="margin-top:10px"><button class="btn pr" onclick="enable2fa(this)">Enable 2FA</button></div>
 </div>
 <div id="twofaRecovery" style="display:none;margin-top:14px">
   <div class="sub"><b>Recovery codes — save them now, shown once.</b>
   Each code works one time if you lose your authenticator.</div>
   <pre id="twofaRecoveryCodes" class="mono"></pre>
   <div class="row" style="justify-content:flex-start;margin-top:10px">
-  <button class="btn pr" onclick="downloadRecoveryCodes()">⬇ Download recovery codes (.txt)</button>
-  <button class="btn" onclick="copyRecoveryCodes()">Copy codes</button></div>
+  <button class="btn pr" onclick="downloadRecoveryCodes(this)">⬇ Download recovery codes (.txt)</button>
+  <button class="btn" onclick="copyRecoveryCodes(this)">Copy codes</button></div>
 </div>
 <div id="twofaDisableWrap" style="display:none;margin-top:14px">
   <label>Password</label>
   <input class="inp" id="twofaPw" type="password" autocomplete="current-password">
   <label>Authenticator or recovery code</label>
-  <input class="inp" id="twofaCode" autocomplete="one-time-code" placeholder="123456">
-  <div style="margin-top:10px"><button class="btn danger" onclick="disable2fa()">Disable 2FA</button></div>
+  <input class="inp" id="twofaCode" autocomplete="one-time-code" placeholder="123456" aria-describedby="twofaDisableErr">
+  <div class="field-err" id="twofaDisableErr" role="alert"></div>
+  <div style="margin-top:10px"><button class="btn danger" onclick="disable2fa(this)">Disable 2FA</button></div>
   <div class="sub">Disabling logs you out everywhere. Replacing the authenticator also needs the password + current code above.</div>
 </div></div>
 <h2 style="margin-top:20px">My servers</h2>
@@ -2471,5 +2909,6 @@ Generate a password for me (shown once)</label>
 </section>
 </main>
 </div>
+{_ui_js_tag()}
 <script>{DASHBOARD_JS}</script>"""
     return gwui.head("COMMANDOR VPS STUDIO · Panel") + f"<body>{body}</body></html>"

@@ -1,4 +1,4 @@
-# SSH Gateway + VPS/Bot Panel (Render + Cloudflare Tunnel + sshd)
+# COMMANDOR VPS STUDIO — SSH Gateway + VPS/Bot Panel (Render + Cloudflare Tunnel + sshd)
 
 A self-contained SSH gateway deployed as a Render Docker web service:
 
@@ -54,8 +54,9 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   Linux user when one exists, otherwise as the container user.
 - **Dedicated VPS (own Render instance per buyer)**: dashboard **Buy
   dedicated VPS** — customer chooses specs (Starter 0.5 CPU/512 MB $10/30d,
-  Standard 1 CPU/2 GB $30, Pro 2 CPU/4 GB $95, Pro Plus 4 CPU/8 GB $190;
-  disk 5/10/25 GB; sell prices overridable via `VPS_CATALOG_JSON`), SSH
+  Standard 1 CPU/2 GB $30, Pro 2 CPU/4 GB $95, Pro Plus 4 CPU/8 GB $190,
+  up to COLOSSUS MAX 12 CPU/96 GB $1,750; disk 5/10/25/50/100/250/500 GB;
+  sell prices/labels overridable via `VPS_CATALOG_JSON`), SSH
   username, and a password (set or generated, shown once) and/or public
   key, then buys. The panel creates a **brand-new Render web service** in
   the owner's account running this repo (Docker, branch `ssh-gateway`,
@@ -195,6 +196,14 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `HEALTH_INTERVAL_SEC` | no | Deep health check interval (default 60) |
 | `GATEWAY_QUOTA_CHECK_INTERVAL_SEC` | no | Quota scan interval (default 2) |
 | `GATEWAY_DEFAULT_QUOTA_MB` | no | Default per-user quota when omitted (default 256) |
+| `PORT` | set by Render | Public HTTP port Render routes to; the app also binds `GATEWAY_HTTP_TUNNEL_PORT` |
+| `GATEWAY_HTTP_TUNNEL_PORT` | no | Local HTTP port behind the Cloudflare Tunnel (default 8080) |
+| `GATEWAY_DATA_DIR` | no | Persistent data root (default `/data`; point the Render disk mount here) |
+| `GATEWAY_SSH_HOSTNAME` | no | Public SSH hostname shown in connect info (default `ssh.commandor.my.id`) |
+| `GATEWAY_WEB_HOSTNAME` | no | Public web hostname shown in connect info (default `gateway.commandor.my.id`) |
+| `GW_CGROUP_ROOT` | no (debug/tests) | Override the cgroup root read for allocated CPU/RAM limits (default `/sys/fs/cgroup`) |
+| `TSNET_DIR` | no | Legacy tsnet sidecar state dir (default `$GATEWAY_DATA_DIR/tsnet-gw`) |
+| `NO_COLOR` | no | Set (any value) to disable ANSI colour in MOTD/neofetch |
 
 ## Files
 
@@ -275,3 +284,166 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   strong/generated passwords + the sshd limits above — prefer generated
   passwords or keys for internet-facing accounts. 2FA (TOTP) protects
   panel login, not SSH.
+
+## Selling flow (owner checklist)
+
+1. **Main panel env first**: set `PANEL_OWNER_USERNAMES=<you>`,
+   `PANEL_PAYMENT_INFO=<how customers pay + contact>`,
+   `RENDER_API_KEY` + `RENDER_OWNER_ID` (dedicated VPS), and decide
+   `VPS_AUTO_PROVISION` (see cost warning below). Register your owner
+   account and enable 2FA; save the recovery codes offline.
+2. **Customer** registers at `/register`, enables 2FA, then either
+   creates an in-container SSH VPS / bot server (plan limits apply) or
+   buys a **dedicated VPS** (own Render service) from the dashboard:
+   plan + disk, SSH username, password (set or generated, shown once)
+   and/or public key.
+3. **Payment is manual** — there is no payment integration. The customer
+   pays per `PANEL_PAYMENT_INFO`; you verify receipt yourself.
+   - `VPS_AUTO_PROVISION=1` (default): the buy provisions immediately,
+     before payment. You then collect payment or suspend/delete.
+   - `VPS_AUTO_PROVISION=0` (recommended until payment is proven): the
+     order waits as `pending_payment`; after payment, approve it in
+     `/admin` → Dedicated VPS orders (one tap provisions it).
+   - Paid in-container plans: assign plan + days in `/admin` after
+     payment; expiry falls back to Free limits, nothing is deleted.
+4. **Delivery**: the order goes `provisioning` → `live` when the child
+   service answers; **My dedicated VPS** then shows the child's current
+   Termius host/port. The customer connects with the SSH username +
+   password/key they chose. Status refresh polls Render + the child's
+   `/api/status`; the relay endpoint is never guessed.
+5. **Renewal/expiry**: dedicated orders carry a 30-day expiry. Before it
+   lapses, collect payment and extend/keep the service; if unpaid,
+   suspend (stops billing usage, data kept on the disk) or delete the
+   Render service from `/admin` (confirm required, irreversible).
+
+> **⚠ Cost warning — auto-provision spends real money.**
+> With `VPS_AUTO_PROVISION=1`, *every* logged-in buy immediately creates
+> a real paid Render service on **your** account (guardrails: max 1
+> dedicated VPS per non-owner customer, buy rate limit, owner
+> unlimited). Render charges you the plan cost (e.g. ~$7/mo Starter,
+> ~$175/mo Pro Plus, up to ~$1,500/mo COLOSSUS MAX) plus ~$0.25/GB
+> disk, whether or not the customer ever pays. Owner/admin views show
+> Render cost next to sell price. If you are not ready to float that,
+> set `VPS_AUTO_PROVISION=0` and approve only after payment.
+
+## Termius connect (customer steps)
+
+1. Open the panel → **My dedicated VPS** (or the homepage connect card)
+   and copy the **current** Termius Host/Port.
+2. Termius → **New Host**: Host = copied host, Port = copied port,
+   Username = the SSH username from the order.
+3. Auth: the SSH password (shown once at buy — save it) or the public
+   key's private half. Connect; the MOTD shows plan, quota and tools.
+4. Plain SSH works too: `ssh -p <port> <user>@<host>`.
+5. **Free relay addresses change on reconnect.** If a saved Termius
+   host stops working, re-copy the current host/port from the panel —
+   do not keep retrying the old one. A paid `PINGGY_TOKEN` gives a
+   persistent endpoint. Fallbacks, in order: tailnet
+   `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net` (Tailscale app,
+   same tailnet), then cloudflared (see connect card).
+
+## Owner ops (`/admin`, owner login or `X-Admin-Token`)
+
+- **Create user**: *Create panel user* — username, set or generated
+  password (shown once, copy/download), assign plan + days. The
+  customer logs in and enables 2FA themselves.
+- **Assign plan**: per user, pick plan + days → **Apply plan** (this is
+  the approve-after-payment step for in-container plans).
+- **Assign dedicated VPS**: provision for any user without the buy flow
+  (specs/disk, SSH password or key, comp $0 by default, bypasses the
+  1-per-customer limit). Without Render env it lands in
+  `awaiting_setup` instead of faking success.
+- **Approve dedicated order**: with `VPS_AUTO_PROVISION=0`, orders wait
+  as `pending_payment`; approve after payment to provision. Also:
+  refresh status, suspend/resume, delete service (confirm required).
+- **Suspend user**: blocks login, stops bots, revokes sessions;
+  unsuspend restores. The owner cannot be suspended/plan-set/deleted.
+- **Delete user**: confirm required; bot workspaces are deleted, the
+  SSH account is removed and its home data is kept on disk.
+- **Reset 2FA**: for a locked-out customer (they re-enrol next login).
+- **SSH users / signup requests**: CRUD isolated SSH accounts, approve
+  or reject public signup requests, view logs/diagnostics/processes.
+
+## Architecture (one project, one image)
+
+Pages (shared `gwui.py` design system): `/` landing + plans + live
+status/connect, `/register`, `/login` (+2FA step), `/panel` Studio
+(Terminal / File Explorer / Hosting / Monitor), `/admin` Studio admin.
+APIs: `/health`, `/api/status`, `POST /signup`, panel API under
+`/panel/api/*` (session cookie, `X-Panel-Request: 1` on POSTs), admin
+API under `/admin/*` (owner session or `X-Admin-Token`).
+
+| File | Role |
+| --- | --- |
+| `gateway.py` | Orchestrator: sshd/cloudflared/tailscale/Pinggy supervision, HTTP routing, health + auto-repair, quota monitor, admin API |
+| `gwcommon.py` | Shared core: config/users/quotas, allocated specs (cgroup > `VPS_*` env > host shared), status/MOTD helpers, secret masking, connect info |
+| `gwpanel.py` | Sellable panel: accounts/sessions/2FA, plans, bot manager + watchdog, file manager, SSH-VPS + dedicated-VPS orders |
+| `gwweb.py` | SSH MOTD renderer, landing/status page, admin manager page |
+| `gwui.py` | COMMANDOR VPS STUDIO design system shared by every page |
+| `gwmonitor.py` | Monitor backend: /proc CPU/memory/disk/network/processes, masked cmdlines, kill safety gate |
+| `gwrender.py` | Dedicated-VPS catalog, Render API client, child create-payload, child status/Termius parsing |
+| `gw-neofetch` | Beast neofetch: allocated plan/CPU/RAM/disk bars, quota, relay endpoint (`neofetch` alias) |
+| `gwshell.py` / `gw-shell` | Login shell wrapper: rlimits, MOTD, restricted cleanup shell |
+| `Dockerfile` | Debian bookworm + OpenSSH + Python 3 + cloudflared + tailscale |
+| `test_gateway.py` | Local tests: `python3 test_gateway.py` (no network, fake Render transport) |
+
+State lives on the persistent disk (`/data`): `config/panel.json`
+(0600), `config/users.json`, `config/password_hashes.json` (0600,
+hashes only), `config/signup_requests.json`, `state/health.json`,
+`state/public_ssh.json` (current relay endpoint), `users/<name>/`
+homes. A dedicated-VPS child is this same image/repo with registration
+off, one SSH user, owner usernames locked, and `VPS_*` allocated-spec
+env — never the owner's `RENDER_API_KEY` or `TUNNEL_TOKEN`.
+
+## Security notes
+
+- Secrets stay in env / 0600 files: `RENDER_API_KEY`, `TUNNEL_TOKEN`,
+  `PINGGY_TOKEN`, `TS_AUTH_KEY`, `GATEWAY_ADMIN_TOKEN` are never logged
+  (masked in logs/cmdlines), never returned by APIs, and never passed
+  to child VPS services. If one ever appears in chat/logs, rotate it.
+- SSH passwords are stored only as sha512crypt hashes; generated
+  passwords are shown once. Prefer keys or generated passwords —
+  password login is internet-facing via the relay.
+- Panel: pbkdf2 password hashes, hashed session tokens, HttpOnly
+  SameSite cookie, CSRF header on POSTs, TOTP 2FA with hashed one-time
+  recovery codes. Set `PANEL_OWNER_USERNAMES` to lock ownership.
+- SSH users are non-root, no sudo/apt, no forwarding/X11/agent,
+  per-user home (700) + folder quota; Monitor can only end your own
+  processes (owner: any non-critical; pid 1/sshd/gateway refused).
+- Allocated specs are honest: cgroup limit > provisioned `VPS_*` plan
+  env > host values labelled **host shared** — the shared physical box
+  is never sold as the customer's VPS.
+
+## Troubleshooting
+
+- **Termius host stopped working / relay changed**: free Pinggy
+  endpoints change on reconnect. Copy the current host/port from the
+  panel/homepage. "Public endpoint starting…" means the relay is
+  reconnecting (backoff 10 s → 300 s) — wait and refresh. For a stable
+  address set a paid `PINGGY_TOKEN`. Check `/health` → `pinggy`.
+- **Specs look like a huge shared host ("host shared")**: no finite
+  cgroup limit and no `VPS_*` plan env reached this instance, so
+  neofetch/Monitor/MOTD label host values honestly instead of faking a
+  plan. On a dedicated child, check `VPS_PLAN_NAME` / `VPS_CPU_CORES` /
+  `VPS_RAM_MB` / `VPS_DISK_GB` in its Render env; on the main panel this
+  label is expected.
+- **Dedicated buy stuck in `awaiting_setup`**: `RENDER_API_KEY` /
+  `RENDER_OWNER_ID` are unset on the main panel. Set them, then
+  approve/refresh the order in `/admin`.
+- **Buy stuck in `pending_payment`**: `VPS_AUTO_PROVISION=0` is on —
+  approve it in `/admin` after payment (by design).
+- **2FA lockout**: use a saved recovery code, or owner clicks
+  **Reset 2FA** for the user in `/admin`. Lost owner 2FA + recovery
+  codes: use `GATEWAY_ADMIN_TOKEN` for admin API access and reset the
+  owner's 2FA, then re-enrol.
+- **Tailscale Funnel name won't connect in Termius**: expected — the
+  `*.ts.net` Funnel name does not resolve publicly and Funnel ingress
+  is TLS/SNI-routed. Use the Pinggy Termius host/port; tailnet
+  `:2222` needs the Tailscale app on the same tailnet. A consumed
+  one-time `TS_AUTH_KEY` also breaks `tailscale up` — use a reusable
+  key (set `TS_AUTH_KEY`, not only the legacy `TAILSCALE_AUTHKEY`).
+- **Over quota / cleanup shell on login**: delete files with the
+  restricted shell (`ls`, `du`, `rm`), or the owner raises the quota.
+- **Child VPS live but no Termius endpoint yet**: refresh the order —
+  the endpoint appears once the child's relay publishes it via its
+  `/api/status`.

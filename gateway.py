@@ -1470,7 +1470,25 @@ class GatewayHandler(BaseHTTPRequestHandler):
             pass
 
     def _json(self, code: int, obj) -> None:
-        self._send(code, json.dumps(obj, indent=2).encode("utf-8"), "application/json; charset=utf-8")
+        # Friendly, consistent API errors: every error body carries
+        # ok:false + a human message; 429s tell clients when to retry.
+        extra = None
+        if code >= 400 and isinstance(obj, dict):
+            obj = dict(obj)
+            obj.setdefault("ok", False)
+            obj.setdefault("error", "request failed")
+            if code == 404:
+                obj.setdefault("hint", "check the URL, or open / for the panel")
+            elif code == 401:
+                obj.setdefault("hint", "log in at /login, then try again")
+            elif code == 429:
+                obj.setdefault("hint", "wait a minute, then try again")
+                obj.setdefault("retry_after_seconds", 60)
+                extra = {"Retry-After": "60"}
+            elif code >= 500:
+                obj.setdefault("hint", "try again; if it keeps failing, check /health")
+        self._send(code, json.dumps(obj, indent=2).encode("utf-8"),
+                   "application/json; charset=utf-8", extra=extra)
 
     def _admin_auth(self) -> int | None:
         """None when authorized; otherwise the HTTP status to answer with.

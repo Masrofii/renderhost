@@ -141,6 +141,86 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
 
 
 # --------------------------------------------------------------------------- HTML
+
+LANDING_JS = r"""
+(function(){
+  var form=document.getElementById('signupForm');
+  if(!form)return;
+  var suDirty=false;
+  var maxQuota=parseInt(form.dataset.maxQuota||'0',10)||0;
+  function field(id,errId,msg){
+    var el=document.getElementById(id),err=document.getElementById(errId);
+    if(el){el.classList.toggle('invalid',!!msg);
+      if(msg)el.setAttribute('aria-invalid','true');else el.removeAttribute('aria-invalid');}
+    if(err){err.textContent=msg||'';err.classList.toggle('show',!!msg);}
+    return !msg;
+  }
+  function validate(){
+    var name=document.getElementById('suName').value.trim().toLowerCase();
+    var key=document.getElementById('suKey').value.trim();
+    var q=document.getElementById('suQuota').value.trim();
+    var ok=true,first=null;
+    if(!/^[a-z_][a-z0-9_-]{0,31}$/.test(name)){
+      ok=field('suName','suNameErr','Username: start with a lowercase letter or _, then lowercase letters, digits, _ or - (max 32).')&&ok;
+      first=first||'suName';
+    }else field('suName','suNameErr','');
+    if(/PRIVATE KEY/.test(key)){
+      ok=field('suKey','suKeyErr','That looks like a PRIVATE key — never paste it. Paste the .pub line only.')&&ok;
+      first=first||'suKey';
+    }else if(!/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+\/=]{20,}/.test(key)){
+      ok=field('suKey','suKeyErr','Paste a full public key line, e.g. ssh-ed25519 AAAA... you@host (generate: ssh-keygen -t ed25519).')&&ok;
+      first=first||'suKey';
+    }else field('suKey','suKeyErr','');
+    if(q&&(!/^\d+$/.test(q)||+q<1||(maxQuota&&+q>maxQuota))){
+      ok=field('suQuota','suQuotaErr','Quota must be a whole number of MB'+(maxQuota?' between 1 and '+maxQuota:'')+', or left empty for the default.')&&ok;
+      first=first||'suQuota';
+    }else field('suQuota','suQuotaErr','');
+    if(first)document.getElementById(first).focus();
+    return ok;
+  }
+  form.addEventListener('input',function(e){
+    suDirty=true;
+    var map={suName:['suName','suNameErr'],suKey:['suKey','suKeyErr'],suQuota:['suQuota','suQuotaErr']};
+    var m=map[e.target.id];if(m)field(m[0],m[1],'');
+  });
+  form.addEventListener('submit',function(e){
+    e.preventDefault();
+    var msg=document.getElementById('suMsg'),btn=document.getElementById('suSubmit');
+    if(!validate()){
+      msg.className='msg err';msg.textContent='✗ Fix the highlighted fields, then send again.';
+      if(window.gwToast)gwToast('Fix the highlighted signup fields','err');
+      return;
+    }
+    var body={name:document.getElementById('suName').value.trim().toLowerCase(),
+              pubkey:document.getElementById('suKey').value.trim()};
+    var q=document.getElementById('suQuota').value.trim();
+    if(q)body.quota_mb=parseInt(q,10);
+    msg.className='msg';msg.textContent='Sending request…';
+    var work=fetch('/signup',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body)})
+      .then(function(r){return r.json().catch(function(){return{};})
+        .then(function(j){return{s:r.status,j:j};});})
+      .then(function(x){
+        if(x.s===201&&x.j.ok){
+          msg.className='msg ok';
+          msg.textContent='✓ Request received for '+x.j.user+' — pending admin approval. You can log in once the admin approves it.';
+          if(window.gwToast)gwToast('Signup request received for '+x.j.user+' — pending admin approval','ok');
+          form.reset();suDirty=false;
+        }else{
+          msg.className='msg err';msg.textContent='✗ '+(x.j.error||('HTTP '+x.s));
+          if(window.gwToast)gwToast(x.j.error||('Signup failed (HTTP '+x.s+')'),'err');
+        }
+      })
+      .catch(function(){
+        msg.className='msg err';msg.textContent='✗ network error, try again';
+        if(window.gwToast)gwToast('Network error — signup not sent, try again','err');
+      });
+    if(window.gwBusy)gwBusy(btn,'Sending…',work);
+  });
+  setTimeout(function(){if(!suDirty)location.reload();},15000);
+})();
+"""
+
 def render_html(status: dict) -> str:
     net = status.get("network", {}) or {}
     res = status.get("resources", {}) or {}
@@ -199,7 +279,9 @@ def render_html(status: dict) -> str:
             + f'<div class="meter {cls}"><span style="width:{min(100.0, float(u.get("percent", 0) or 0)):.1f}%"></span></div></div>'
         )
     if not user_cards:
-        user_cards.append('<div class="user">No users configured yet.</div>')
+        user_cards.append('<div class="empty-state"><b>No SSH accounts yet</b>'
+                          'Request one below, or register for the panel to launch '
+                          'your first SSH VPS / bot server.</div>')
 
     status_pill = ('<span class="pill ok"><span class="dot"></span>HEALTHY</span>' if ok
                    else '<span class="pill bad"><span class="dot"></span>DEGRADED / STARTING</span>')
@@ -231,12 +313,21 @@ def render_html(status: dict) -> str:
     </div>
     {status_pill}
   </header>
+  <div class="cta-row" aria-label="Get started" style="margin:4px 0 16px">
+    <a class="btn pr" href="/register">Create free account</a>
+    <a class="btn" href="/panel">Open panel</a>
+    <a class="btn" href="/#plans">See plans</a>
+    <a class="btn" href="/#dedicated">Dedicated VPS</a>
+    <a class="btn" href="/#signup">Request SSH account</a>
+    <a class="btn" href="/#connect">How to connect</a>
+  </div>
 
   {gwpanel.render_landing_section()}
   <div class="grid2" id="status">
     <div class="card">
       <h2>Static address &amp; IPv6 <span class="ar">· العنوان الثابت وعنوان IPv6</span></h2>
-      <div class="big">{_esc(ssh_host)}</div>
+      <div class="big" id="sshHost">{_esc(ssh_host)}</div>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('sshHost').innerText,'SSH host',this)">Copy SSH host</button>
       <div class="sub" style="margin-top:4px">SSH over Cloudflare Tunnel (standard port 22 on the client; TLS 443 to Cloudflare edge)</div>
       <span class="lbl">Edge IPv6 <span class="ar">(IPv6 للطرف الثابت)</span></span>
       <div class="addr">{_esc(v6_main)}</div>
@@ -255,19 +346,22 @@ def render_html(status: dict) -> str:
         <strong style="color:var(--txt)">1. Termius easy connect (recommended):</strong>
         no Tailscale app, no cloudflared on your PC/phone. Add a host in Termius:
       </div>
-      <pre class="cmd">{termius_block}</pre>
+      <pre class="cmd" id="termiusBlock">{termius_block}</pre>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('termiusBlock').innerText,'Termius settings',this)">Copy Termius settings</button>
       <div style="font-size:12px;color:var(--muted);line-height:1.6">{termius_note}</div>
       <pre class="cmd" id="sshcmd">{_esc(conn.get('ssh'))}</pre>
-      <button class="copy" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('sshcmd').innerText);this.innerText='Copied ✓';setTimeout(()=>this.innerText='Copy command',1400)">Copy command</button>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('sshcmd').innerText,'SSH command',this)">Copy command</button>
       <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
         <strong style="color:var(--txt)">2. On your tailnet:</strong>
       </div>
-      <pre class="cmd">{_esc(conn.get('tailscale'))}</pre>
+      <pre class="cmd" id="tsCmd">{_esc(conn.get('tailscale'))}</pre>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('tsCmd').innerText,'Tailnet command',this)">Copy tailnet command</button>
       <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
         <strong style="color:var(--txt)">3. Cloudflare fallback:</strong>
         client needs <span class="mono" style="color:#a5f3fc">cloudflared</span>. Run:
       </div>
-      <pre class="cmd">{_esc(conn.get('cloudflared'))}</pre>
+      <pre class="cmd" id="cfCmd">{_esc(conn.get('cloudflared'))}</pre>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('cfCmd').innerText,'Cloudflare command',this)">Copy fallback command</button>
       <div class="sub" style="margin-top:12px;line-height:1.7">
         Authentication: SSH password or public key (root disabled). Panel login can add 2FA.<br>
         Every account is isolated in its own home with forwarding disabled.<br>
@@ -275,7 +369,8 @@ def render_html(status: dict) -> str:
         No apt/sudo inside — use <span class="mono">pip install --user</span> / <span class="mono">npm --prefix ~/.local</span>.
       </div>
       <span class="lbl">Host key fingerprint</span>
-      <div class="addr" style="font-size:12px">{_esc(fp)}</div>
+      <div class="addr" id="hostFp" style="font-size:12px">{_esc(fp)}</div>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('hostFp').innerText,'Host key fingerprint',this)">Copy fingerprint</button>
     </div>
 
     <div class="card" id="signup">
@@ -288,18 +383,21 @@ def render_html(status: dict) -> str:
         <span class="mono" style="color:#a5f3fc">ssh-keygen -t ed25519</span> and paste the
         <span class="mono">.pub</span> line below (never your private key).
       </div>
-      <form id="signupForm" method="post" action="/signup">
+      <form id="signupForm" method="post" action="/signup" novalidate data-max-quota="{_esc(C.SIGNUP_MAX_QUOTA_MB)}">
         <label class="lbl" for="suName" style="margin-top:0">Username</label>
         <input id="suName" class="inp" name="name" pattern="[a-z_][a-z0-9_-]{{0,31}}"
                title="lowercase letters/digits/_/-" placeholder="e.g. dev_user" required
-               style="margin-top:6px" autocomplete="username">
+               style="margin-top:6px" autocomplete="username" aria-describedby="suNameErr">
+        <div class="field-error" id="suNameErr" role="alert"></div>
         <label class="lbl" for="suKey">SSH public key</label>
         <textarea id="suKey" class="inp" name="pubkey" required maxlength="4096"
-                  placeholder="ssh-ed25519 AAAA... you@host" style="margin-top:6px"></textarea>
-        <label class="lbl" for="suQuota">Quota request (MB, optional, max {_esc(C.SIGNUP_MAX_QUOTA_MB)})</span>
+                  placeholder="ssh-ed25519 AAAA... you@host" style="margin-top:6px" aria-describedby="suKeyErr"></textarea>
+        <div class="field-error" id="suKeyErr" role="alert"></div>
+        <label class="lbl" for="suQuota">Quota request (MB, optional, max {_esc(C.SIGNUP_MAX_QUOTA_MB)})</label>
         <input id="suQuota" class="inp" name="quota_mb" type="number" min="1"
                max="{_esc(C.SIGNUP_MAX_QUOTA_MB)}" placeholder="default"
-               style="margin-top:6px;max-width:180px">
+               style="margin-top:6px;max-width:180px" aria-describedby="suQuotaErr">
+        <div class="field-error" id="suQuotaErr" role="alert"></div>
         <div style="margin-top:12px">
           <button type="submit" class="btn pr" id="suSubmit">Request account</button>
         </div>
@@ -347,30 +445,7 @@ def render_html(status: dict) -> str:
     Open-source trust: verify the host key fingerprint on first connect.</div>
   {gwui.footer()}
 </div>
-<script>
-var suDirty=false;
-document.getElementById('signupForm').addEventListener('input',function(){{suDirty=true;}});
-document.getElementById('signupForm').addEventListener('submit',function(e){{
-  e.preventDefault();
-  var msg=document.getElementById('suMsg'),btn=document.getElementById('suSubmit');
-  var body={{name:document.getElementById('suName').value.trim().toLowerCase(),
-             pubkey:document.getElementById('suKey').value.trim()}};
-  var q=document.getElementById('suQuota').value.trim();
-  if(q)body.quota_mb=parseInt(q,10);
-  btn.disabled=true;msg.className='msg';msg.textContent='Sending request…';
-  fetch('/signup',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}})
-    .then(function(r){{return r.json().catch(function(){{return{{}};}}).then(function(j){{return{{s:r.status,j:j}};}});}})
-    .then(function(x){{
-      btn.disabled=false;
-      if(x.s===201&&x.j.ok){{msg.className='msg ok';
-        msg.textContent='✓ Request received for '+x.j.user+' — pending admin approval. You can log in once the admin approves it.';
-        document.getElementById('signupForm').reset();suDirty=false;}}
-      else{{msg.className='msg err';msg.textContent='✗ '+(x.j.error||('HTTP '+x.s));}}
-    }})
-    .catch(function(){{btn.disabled=false;msg.className='msg err';msg.textContent='✗ network error, try again';}});
-}});
-setTimeout(function(){{if(!suDirty)location.reload();}},15000);
-</script>
+<script>{LANDING_JS}</script>
 """
     return (gwui.head("COMMANDOR VPS STUDIO · " + str(ssh_host))
             + "<body>" + body + "</body></html>")
@@ -386,7 +461,52 @@ function esc(s){var d=document.createElement("span");d.textContent=(s==null?"":S
 function fmtBytes(n){n=+n||0;if(!isFinite(n))return "?";var u=["B","KB","MB","GB","TB"];var i=0;while(n>=1024&&i<u.length-1){n/=1024;i++;}return n.toFixed(n<10&&i>0?1:0)+" "+u[i];}
 function fmtDur(s){s=Math.max(0,Math.floor(+s||0));var d=Math.floor(s/86400);s%=86400;var h=Math.floor(s/3600);s%=3600;var m=Math.floor(s/60);var ss=s%60;if(d)return d+"d "+h+"h "+m+"m";if(h)return h+"h "+m+"m";if(m)return m+"m "+ss+"s";return ss+"s";}
 function setMsg(txt,ok){var el=$("msg");el.textContent=txt||"";el.className="msg "+(ok?"ok":"err");}
-function toast(txt,ok){setMsg(txt,ok===true);setTimeout(function(){if($("msg").textContent===txt)$("msg").textContent="";},8000);}
+function toast(txt,ok){setMsg(txt,ok===true);
+  if(window.gwToast)gwToast(txt,ok===true?"ok":(ok===false?"err":"info"));
+  setTimeout(function(){if($("msg").textContent===txt)$("msg").textContent="";},8000);}
+function emptyRow(cols,title,hint){return "<tr><td colspan='"+cols+"'><div class='empty-state'><b>"+esc(title)+"</b>"+esc(hint||"")+"</div></td></tr>";}
+function loadingRow(cols,label){return "<tr><td colspan='"+cols+"' class='sub'><span class='spinner'></span> "+esc(label||"Loading…")+"</td></tr>";}
+function confirmDlg(m){return window.gwConfirm?gwConfirm(m):confirm(m);}
+function busy(btn,label,work){return window.gwBusy?gwBusy(btn,label,work):Promise.resolve(work());}
+function applyTableFilter(bodyId,searchId,filterId,emptyId){
+  var body=$(bodyId);if(!body)return;
+  var q=searchId&&$(searchId)?($(searchId).value||"").trim().toLowerCase():"";
+  var f=filterId&&$(filterId)?($(filterId).value||""):"";
+  var shown=0,total=0;
+  Array.prototype.forEach.call(body.querySelectorAll("tr[data-search]"),function(tr){
+    total++;
+    var hit=(!q||tr.dataset.search.indexOf(q)>=0)&&(!f||(tr.dataset.status||"")===f||(tr.dataset.flags||"").split(" ").indexOf(f)>=0);
+    tr.style.display=hit?"":"none";if(hit)shown++;
+  });
+  var empty=emptyId?$(emptyId):null;
+  if(empty){empty.style.display=(total&&!shown)?"block":"none";
+    if(total&&!shown)empty.innerHTML="<b>No matches</b>Nothing matches the current search/filter — clear it to see all "+total+".";}
+}
+var LIVE_ORDER={live:1,running:1,active:1,ready:1};
+function updateSummary(){
+  var users=window._panelUsers,orders=window._vpsOrders,servers=window._panelServers;
+  if(users){var owners=users.filter(function(u){return u.is_owner;}).length;
+    var susp=users.filter(function(u){return u.suspended;}).length;
+    $("sumUsers").textContent=String(users.length);
+    $("sumUsersSub").textContent=owners+" owner(s) · "+susp+" suspended";}
+  if(orders){var live=orders.filter(function(o){return LIVE_ORDER[o.status];});
+    var rev=live.reduce(function(a,o){return a+(+o.price_usd||0);},0);
+    $("sumOrders").textContent=live.length+" / "+orders.length;
+    $("sumOrdersSub").textContent="live / total dedicated orders";
+    $("sumRevenue").textContent="$"+(Math.round(rev*100)/100);
+    $("sumRevenueSub").textContent="est. per 30 days from live orders (comp = $0)";}
+  if(servers){var bots=servers.filter(function(sv){return sv.type==="bot";});
+    var running=bots.filter(function(sv){return LIVE_ORDER[sv.status]||sv.status==="started";}).length;
+    $("sumBots").textContent=running+" / "+bots.length;
+    $("sumBotsSub").textContent="bot servers running / total · "+servers.length+" panel servers";}
+}
+function adminRefresh(btn){
+  return busy(btn,"Refreshing…",function(){
+    return refreshStatus().then(refreshAdminUsers)
+      .then(function(){toast("refreshed",true);})
+      .catch(function(){toast("refresh failed — check connection",false);});
+  });
+}
 function api(path,method,body){
   var h={"Content-Type":"application/json","X-Panel-Request":"1"};
   var t=token();if(t)h["X-Admin-Token"]=t;
@@ -454,12 +574,15 @@ function renderStatus(s){
     (pg.error?"<span class='tag bad'>"+esc(pg.error)+"</span>":"")+
     (term.host
       ? "<pre class='cmd'>Host: "+esc(term.host)+"\nPort: "+esc(term.port)+"\nUsername: &lt;username&gt;\nAuth: SSH password or key</pre>"+
-        "<pre class='cmd' id='cmd1'>"+esc(connInfo.ssh||"")+"</pre>"
+        "<pre class='cmd' id='cmd1'>"+esc(connInfo.ssh||"")+"</pre>"+
+        "<button type='button' class='copy' onclick=\"gwCopy(document.getElementById('cmd1').innerText,'SSH command',this)\">Copy SSH command</button>"
       : "<pre class='cmd'>"+esc(term.note||"public endpoint starting…")+"</pre>")+
     (term.note?"<div class='sub'>"+esc(term.note)+"</div>":"");
-  conn+="<span class='lbl'>2. On your tailnet</span><pre class='cmd'>"+esc(connInfo.tailscale||"")+"</pre>";
+  conn+="<span class='lbl'>2. On your tailnet</span><pre class='cmd' id='cmd2'>"+esc(connInfo.tailscale||"")+"</pre>"+
+    "<button type='button' class='copy' onclick=\"gwCopy(document.getElementById('cmd2').innerText,'Tailnet command',this)\">Copy tailnet command</button>";
   conn+="<span class='lbl'>3. Cloudflare fallback (needs cloudflared on client)</span>"+
-    "<pre class='cmd'>"+esc(connInfo.cloudflared||"")+"</pre>"+
+    "<pre class='cmd' id='cmd3'>"+esc(connInfo.cloudflared||"")+"</pre>"+
+    "<button type='button' class='copy' onclick=\"gwCopy(document.getElementById('cmd3').innerText,'Cloudflare command',this)\">Copy fallback command</button>"+
     "<div class='sub'>or local listener: cloudflared access tcp --hostname "+esc(gw.ssh_host||"")+" --url 127.0.0.1:2222 then Termius 127.0.0.1:2222</div>";
   conn+="<span class='lbl'>SSH address</span><div class='addr'>"+esc(gw.ssh_host||"")+" (port 22 via Cloudflare Tunnel)</div>";
   conn+="<span class='lbl'>Web</span><div class='addr'>https://"+esc(gw.web_host||"")+"</div>";
@@ -471,15 +594,15 @@ function refreshAdminUsers(){
   loadSignupRequests();
   loadPanelAdmin();
   api("/admin/users").then(function(r){
-    if(r.status===404){$("uNote").innerHTML="<div class='user'>Admin API is disabled — log in as panel owner, or set GATEWAY_ADMIN_TOKEN and enter it in the sidebar.</div>";$("uBody").innerHTML="";return;}
-    if(r.status===403){$("uNote").innerHTML="<div class='user'><span class='tag bad'>forbidden</span> <span class='sub'>Log in as panel owner, or enter the correct admin token in the sidebar.</span></div>";$("uBody").innerHTML="";return;}
+    if(r.status===404){$("uNote").innerHTML="<div class='empty-state'><b>Admin API disabled</b>Log in as panel owner, or set GATEWAY_ADMIN_TOKEN and enter it in the sidebar.</div>";$("uBody").innerHTML="";return;}
+    if(r.status===403){$("uNote").innerHTML="<div class='empty-state'><b>Forbidden</b>Log in as panel owner, or enter the correct admin token in the sidebar.</div>";$("uBody").innerHTML="";return;}
     if(r.status!==200){$("uNote").innerHTML="";return;}
     var doc=r.doc,env=new Set(doc.env_users||[]);
     var body="";
     (doc.users||[]).forEach(function(u){
       var isEnv=env.has(u.name);
       var st=u.over_quota?"<span class='tag bad'>OVER QUOTA</span>":(u.cleanup_active?"<span class='tag bad'>CLEANUP SHELL</span>":"<span class='tag ok'>within quota</span>");
-      body+="<tr><td><b class='mono'>"+esc(u.name)+"</b> "+(isEnv?"<span class='tag'>env</span>":"")+"</td>"+
+      body+="<tr data-search='"+esc((u.name+" "+(isEnv?"env":"")+" "+(u.over_quota?"over quota":"within quota")).toLowerCase())+"' data-status='"+(u.over_quota?"over_quota":"active")+"'><td><b class='mono'>"+esc(u.name)+"</b> "+(isEnv?"<span class='tag'>env</span>":"")+"</td>"+
         "<td class='mono'>"+u.quota_mb+" MB</td>"+
         "<td style='min-width:140px'><span class='mono' style='font-size:12px'>"+fmtBytes(u.used_bytes)+" · "+(u.percent||0)+"%</span><div>"+meterPct(u.percent||0)+"</div></td>"+
         "<td class='mono' style='font-size:12px'>"+(u.pubkeys||[]).length+" key(s)"+(u.password_login?" + password":"")+"</td>"+
@@ -489,8 +612,9 @@ function refreshAdminUsers(){
             "<button class='btn' onclick='editUser(\""+esc(u.name)+"\")'>Edit</button> "+
             "<button class='btn dng' onclick='delUser(\""+esc(u.name)+"\")'>Delete</button>")+"</td></tr>";
     });
-    $("uBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no users</td></tr>";
-    window._adminUsers=doc.users||[];
+    $("uBody").innerHTML=body||emptyRow(6,"No SSH users yet","Add one with the form above, or approve a signup request.");
+    window._adminUsers=doc.users||[];$("uNote").innerHTML="";
+    applyTableFilter("uBody","uSearch",null,"uEmpty");
   });
 }
 function loadSignupRequests(){
@@ -501,7 +625,7 @@ function loadSignupRequests(){
     var reqs=(r.doc||{}).requests||[];
     var body="";
     reqs.forEach(function(q){
-      body+="<tr><td><b class='mono'>"+esc(q.name)+"</b></td>"+
+      body+="<tr data-search='"+esc(String(q.name).toLowerCase())+"'><td><b class='mono'>"+esc(q.name)+"</b></td>"+
         "<td class='mono'>"+q.quota_mb+" MB</td>"+
         "<td class='mono' style='font-size:12px'>"+(q.pubkeys||[]).length+" key(s)</td>"+
         "<td class='mono' style='font-size:12px'>"+esc(q.created_at||"—")+"</td>"+
@@ -509,11 +633,12 @@ function loadSignupRequests(){
           "<button class='btn pr' onclick='decideSignup(\""+esc(q.name)+"\",true)'>Approve</button> "+
           "<button class='btn dng' onclick='decideSignup(\""+esc(q.name)+"\",false)'>Reject</button></td></tr>";
     });
-    $("sBody").innerHTML=body||"<tr><td colspan='5' class='sub'>no pending signup requests</td></tr>";
+    $("sBody").innerHTML=body||emptyRow(5,"No pending signup requests","Public Get-an-account requests will appear here for approval.");
+    applyTableFilter("sBody","sSearch",null,"sEmpty");
   });
 }
 function decideSignup(name,approve){
-  if(!confirm((approve?"Approve":"Reject")+" signup request for '"+name+"'?"))return;
+  if(!confirmDlg((approve?"Approve":"Reject")+" signup request for '"+name+"'?"))return;
   api("/admin/signup-requests/"+(approve?"approve":"reject"),"POST",{name:name}).then(function(r){
     var d=r.doc||{};
     if(r.status===200&&d.ok){toast(name+" "+d.status+(approve?" — sshd restarting (~1s)":""),true);loadSignupRequests();refreshAdminUsers();}
@@ -533,14 +658,15 @@ function editUser(name){
     :"Password login OFF (key only) — set a password to enable Termius user+pass.";
   $("fQuota").value=u.quota_mb;
   $("fTitle").textContent="Update user · "+u.name;
-  $("fSubmit").value="Save changes";
+  $("fSubmit").textContent="Save changes";
 }
 function resetForm(){
   $("fEdit").value="";$("fName").disabled=false;$("fKeys").value="";$("fQuota").value="";
   $("fPw").value="";$("fGenPw").checked=false;$("fDisablePw").checked=false;$("fPwNote").textContent="";
-  $("fTitle").textContent="Add user";$("fSubmit").value="Create user";setMsg("");
+  $("fTitle").textContent="Add user";$("fSubmit").textContent="Create user";setMsg("");
 }
 function submitUser(){
+  if($("fSubmit").dataset.gwBusy==="1")return;
   var name=$("fName").value.trim().toLowerCase();
   var keys=$("fKeys").value.trim();
   var quota=$("fQuota").value.trim();
@@ -550,20 +676,25 @@ function submitUser(){
   if($("fPw").value)body.password=$("fPw").value;
   if($("fGenPw").checked)body.generate_password=true;
   if($("fDisablePw").checked)body.disable_password=true;
-  if($("fEdit").value&&!keys&&!quota&&!body.password&&!body.generate_password&&!body.disable_password){setMsg("nothing to update",false);return;}
-  api("/admin/users","POST",body).then(function(r){
-    var d=r.doc||{};
-    if(r.status===200&&d.ok){
-      toast((d.user)+" saved — sshd restarting (~1s)",true);
-      if(d.generated_password)alert("Generated SSH password for "+d.user+" — save it now, shown once:\n"+d.generated_password);
-      resetForm();refreshStatus();refreshAdminUsers();
-    }else{
-      setMsg("HTTP "+r.status+": "+(d.error||d.message||"unknown error"),false);
-    }
+  if(!name){toast("enter a username first",false);$("fName").focus();return;}
+  if($("fEdit").value&&!keys&&!quota&&!body.password&&!body.generate_password&&!body.disable_password){toast("nothing to update",false);return;}
+  busy($("fSubmit"),$("fEdit").value?"Saving…":"Creating…",function(){
+    return api("/admin/users","POST",body).then(function(r){
+      var d=r.doc||{};
+      if(r.status===200&&d.ok){
+        toast((d.user)+" saved — sshd restarting (~1s)",true);
+        var gen=d.generated_password,user=d.user;
+        resetForm();
+        if(gen)showGeneratedPw("fOut",user,gen,"Generated SSH password");
+        refreshStatus();refreshAdminUsers();
+      }else{
+        toast("HTTP "+r.status+": "+(d.error||d.message||"unknown error"),false);
+      }
+    }).catch(function(){toast("network error — user not saved",false);});
   });
 }
 function delUser(name){
-  if(!confirm("Remove SSH user '"+name+"'?\nTheir home data folder is kept on disk."))return;
+  if(!confirmDlg("Remove SSH user '"+name+"'?\nTheir home data folder is kept on disk."))return;
   api("/admin/users?name="+encodeURIComponent(name),"DELETE").then(function(r){
     var d=r.doc||{};
     if(r.status===200&&d.ok){toast(name+" removed — home data kept on disk",true);refreshAdminUsers();}
@@ -577,25 +708,26 @@ function doRepair(comp){
     else setMsg(comp+": "+(d.message||"HTTP "+r.status),false);
   });
 }
-function loadLogs(){
+function loadLogs(btn){
   var f=$("logFile").value,n=$("logN").value||"300";
-  $("logBox").textContent="loading…";
-  api("/admin/logs?file="+encodeURIComponent(f)+"&n="+encodeURIComponent(n)).then(function(r){
+  $("logBox").innerHTML="<span class='spinner'></span> loading…";
+  return busy(btn,"Loading…",function(){return api("/admin/logs?file="+encodeURIComponent(f)+"&n="+encodeURIComponent(n)).then(function(r){
     var d=r.doc||{};
     if(r.status===403){$("logBox").textContent="forbidden — owner login or admin token required";return;}
     if(r.status===404){$("logBox").textContent="admin API disabled — owner login or admin token required";return;}
     var lines=d.lines||[];
     $("logBox").textContent=lines.length?lines.join("\n"):"(empty "+d.file+")";
-  });
+  });});
 }
-function loadProcesses(){
-  api("/admin/processes").then(function(r){
+function loadProcesses(btn){
+  if(!$("procBody").querySelector("tr[data-search]"))$("procBody").innerHTML=loadingRow(8,"Loading processes…");
+  return busy(btn,"Refreshing…",function(){return api("/admin/processes").then(function(r){
     var d=r.doc||{};
     if(r.status===403){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>forbidden — owner login or admin token required</td></tr>";return;}
     if(r.status===404){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>admin API disabled — owner login or admin token required</td></tr>";return;}
     window._procs=d.processes||[];
     renderProcTable();
-  });
+  });});
 }
 function renderProcTable(){
   var procs=window._procs||[];
@@ -607,16 +739,17 @@ function renderProcTable(){
     if(managedOnly&&!p.managed)return;
     var mark=p.managed?"<span class='tag ok'>managed</span>":"<span class='tag'>host</span>";
     var hl=(+p.cpu_seconds)>60?" style='border-left:3px solid #f59e0b'":"";
-    body+="<tr"+hl+"><td class='mono'>"+p.pid+"</td><td class='mono' style='font-size:12px'>"+(p.uid!=null?p.uid:"—")+"</td><td>"+esc(p.state)+"</td><td class='mono' style='font-size:12px'>"+p.cpu_seconds+"</td><td class='mono' style='font-size:12px'>"+p.rss_mb+"</td><td style='font-size:12px'>"+(p.age_seconds!=null?fmtDur(p.age_seconds):"—")+"</td><td class='mono' style='font-size:12px;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title=''>"+esc(p.cmdline)+"</td><td style='white-space:nowrap'>"+mark+"</td></tr>";
+    body+="<tr data-search='"+esc((p.cmdline||"").toLowerCase())+"'"+hl+"><td class='mono'>"+p.pid+"</td><td class='mono' style='font-size:12px'>"+(p.uid!=null?p.uid:"—")+"</td><td>"+esc(p.state)+"</td><td class='mono' style='font-size:12px'>"+p.cpu_seconds+"</td><td class='mono' style='font-size:12px'>"+p.rss_mb+"</td><td style='font-size:12px'>"+(p.age_seconds!=null?fmtDur(p.age_seconds):"—")+"</td><td class='mono' style='font-size:12px;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title=''>"+esc(p.cmdline)+"</td><td style='white-space:nowrap'>"+mark+"</td></tr>";
   });
-  $("procBody").innerHTML=body||"<tr><td colspan='8' class='sub'>no processes</td></tr>";
+  $("procBody").innerHTML=body||emptyRow(8,"No processes match","Clear the filter, or refresh to reload the process list.");
 }
 function saveToken(){localStorage.setItem(TKEY,$("tokIn").value.trim());toast("token saved",true);refreshAdminUsers();}
 function clearToken(){localStorage.removeItem(TKEY);$("tokIn").value="";toast("token cleared",true);refreshAdminUsers();}
 function refreshStatus(){return fetch("/api/status").then(function(r){return r.json();}).then(function(s){window._status=s;renderStatus(s);});}
 function loadPanelAdmin(){
   api("/admin/panel/users").then(function(r){
-    if(r.status!==200){$("pBody").innerHTML="<tr><td colspan='6' class='sub'>HTTP "+r.status+"</td></tr>";return;}
+    if(r.status!==200){$("pBody").innerHTML=emptyRow(6,"Panel users unavailable","HTTP "+r.status+" — owner login or admin token required.");return;}
+    window._panelUsers=r.doc.users||[];updateSummary();
     var body="";
     (r.doc.users||[]).forEach(function(u){
       var actions;
@@ -634,7 +767,8 @@ function loadPanelAdmin(){
         (u.twofa_enabled?"<button class='btn dng' onclick='resetPanel2fa(\""+esc(u.username)+"\")'>Reset 2FA</button> ":"")+
         "<button class='btn dng' onclick='deletePanelUser(\""+esc(u.username)+"\")'>Delete user</button>";
       }
-      body+="<tr><td><b class='mono'>"+esc(u.username)+"</b>"+
+      var flags=[u.is_owner?"owner":"",u.suspended?"suspended":"active",u.twofa_enabled?"2fa":"no2fa",String(u.stored_plan||u.plan_label||"").toLowerCase()].join(" ");
+      body+="<tr data-search='"+esc((u.username+" "+(u.plan_label||"")+" "+flags).toLowerCase())+"' data-status='"+(u.suspended?"suspended":"active")+"' data-flags='"+esc(flags)+"'><td><b class='mono'>"+esc(u.username)+"</b>"+
         (u.is_owner?" <span class='tag ok'>Owner</span>":"")+
         (u.created_at?"<div class='sub'>since "+esc(String(u.created_at).slice(0,10))+"</div>":"")+"</td><td>"+esc(u.plan_label)+
         (u.plan_expires?"<div class='sub'>expires "+new Date(u.plan_expires*1000).toLocaleDateString()+"</div>":"")+"</td>"+
@@ -644,28 +778,31 @@ function loadPanelAdmin(){
         (u.twofa_enabled?" <span class='tag ok'>2FA</span>":" <span class='sub'>no 2FA</span>")+"</td>"+
         "<td style='white-space:nowrap'>"+actions+"</td></tr>";
     });
-    $("pBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no panel users yet</td></tr>";
+    $("pBody").innerHTML=body||emptyRow(6,"No panel users yet","Create one with the Create panel user form above.");
+    applyTableFilter("pBody","pSearch","pFilter","pEmpty");
     var dl=$("panelUserList");
     if(dl)dl.innerHTML=(r.doc.users||[]).map(function(u){
       return "<option value='"+esc(u.username)+"'>";}).join("");
   });
   api("/admin/panel/servers").then(function(r){
     if(r.status!==200)return;
+    window._panelServers=r.doc.servers||[];updateSummary();
     var body="";
     (r.doc.servers||[]).forEach(function(sv){
-      body+="<tr><td><b>"+esc(sv.name)+"</b><div class='sub mono'>"+esc(sv.owner)+"</div></td>"+
+      body+="<tr data-search='"+esc((sv.name+" "+sv.owner+" "+sv.type+" "+sv.status).toLowerCase())+"'><td><b>"+esc(sv.name)+"</b><div class='sub mono'>"+esc(sv.owner)+"</div></td>"+
         "<td>"+esc(sv.type)+(sv.template?" · "+esc(sv.template):"")+"</td><td>"+esc(sv.status)+"</td>"+
         "<td style='white-space:nowrap'>"+(sv.type==="bot"?"<button class='btn' onclick='panelServerAction(\""+sv.id+"\",\"stop\")'>Stop</button> ":"")+
         "<button class='btn dng' onclick='panelServerAction(\""+sv.id+"\",\"delete\")'>Delete</button></td></tr>";
     });
-    $("psBody").innerHTML=body||"<tr><td colspan='4' class='sub'>no panel servers</td></tr>";
+    $("psBody").innerHTML=body||emptyRow(4,"No panel servers yet","Bot / SSH VPS servers created in the panel will appear here.");
   });
   loadVpsOrders();
 }
 function loadVpsOrders(){
   api("/admin/panel/vps-orders").then(function(r){
-    if(r.status!==200){$("vpsBody").innerHTML="<tr><td colspan='6' class='sub'>HTTP "+r.status+"</td></tr>";return;}
+    if(r.status!==200){$("vpsBody").innerHTML=emptyRow(6,"Dedicated orders unavailable","HTTP "+r.status+" — owner login or admin token required.");return;}
     var d=r.doc||{};
+    window._vpsOrders=d.orders||[];updateSummary();
     $("vpsWarn").innerHTML="<b>⚠ Cost warning:</b> "+esc(d.warning||"")+
       (d.render_configured?"":" <b>RENDER_API_KEY / RENDER_OWNER_ID not set — buys wait as awaiting_setup.</b>");
     var specSel=$("avSpec"),diskSel=$("avDisk");
@@ -696,7 +833,7 @@ function loadVpsOrders(){
           actions+="<button class='btn dng' onclick='vpsAction(\""+o.id+"\",\"suspend\")'>Suspend</button> ";
         actions+="<button class='btn dng' onclick='vpsAction(\""+o.id+"\",\"delete\")'>Delete service</button>";
       }
-      body+="<tr><td><b class='mono'>"+esc(o.user)+"</b><div class='sub mono'>ssh: "+esc(o.ssh_username)+"</div></td>"+
+      body+="<tr data-search='"+esc((o.user+" "+o.ssh_username+" "+(o.label||o.plan||"")+" "+o.status).toLowerCase())+"' data-status='"+esc(o.status)+"'><td><b class='mono'>"+esc(o.user)+"</b><div class='sub mono'>ssh: "+esc(o.ssh_username)+"</div></td>"+
         "<td>"+esc(o.label||o.plan)+"<div class='sub'>"+esc(o.cpu)+" · "+esc(o.ram_mb)+" MB · "+esc(o.disk_gb)+" GB</div></td>"+
         "<td>$"+esc(o.price_usd)+"<div class='sub'>Render cost ~$"+esc(o.render_cost_usd)+" + disk ~$"+esc(o.disk_cost_usd)+"</div></td>"+
         "<td>"+esc(o.status)+(o.error?"<div class='sub' style='color:var(--bad)'>"+esc(o.error)+"</div>":"")+"</td>"+
@@ -704,13 +841,14 @@ function loadVpsOrders(){
         (o.service_url?"<div><a href='"+esc(o.service_url)+"' target='_blank' rel='noopener'>instance</a></div>":"")+"</td>"+
         "<td style='white-space:nowrap'>"+actions+"</td></tr>";
     });
-    $("vpsBody").innerHTML=body||"<tr><td colspan='6' class='sub'>no dedicated VPS orders yet</td></tr>";
+    $("vpsBody").innerHTML=body||emptyRow(6,"No dedicated VPS orders yet","Assign one above, or orders appear here when customers buy.");
+    applyTableFilter("vpsBody","vpsSearch","vpsFilter","vpsEmpty");
   });
 }
 function vpsAction(id,action){
   var body={};
   if(action==="delete"){
-    if(!confirm("Delete this dedicated VPS Render service? The customer's instance and disk are destroyed. This cannot be undone."))return;
+    if(!confirmDlg("Delete this dedicated VPS Render service? The customer's instance and disk are destroyed. This cannot be undone."))return;
     body.confirm=true;
   }
   if(action==="suspend"&&!confirm("Suspend this dedicated VPS?"))return;
@@ -725,17 +863,17 @@ function setPanelPlan(name){
     toast(r.doc.ok?name+" -> "+plan+" ("+days+" days)":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
 }
 function deletePanelUser(name){
-  if(!confirm("Delete panel user '"+name+"' completely?\nTheir bot servers are stopped and workspaces deleted, sessions revoked, and their SSH account removed (home data folder kept). This cannot be undone."))return;
+  if(!confirmDlg("Delete panel user '"+name+"' completely?\nTheir bot servers are stopped and workspaces deleted, sessions revoked, and their SSH account removed (home data folder kept). This cannot be undone."))return;
   api("/admin/panel/users/delete","POST",{username:name,confirm:true}).then(function(r){
     toast(r.doc.ok?(r.doc.note||name+" deleted"):(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();refreshAdminUsers();});
 }
 function suspendPanelUser(name,suspended){
-  if(!confirm((suspended?"Suspend":"Unsuspend")+" panel user '"+name+"'?"))return;
+  if(!confirmDlg((suspended?"Suspend":"Unsuspend")+" panel user '"+name+"'?"))return;
   api("/admin/panel/users/suspend","POST",{username:name,suspended:suspended}).then(function(r){
     toast(r.doc.ok?name+(suspended?" suspended":" unsuspended"):(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
 }
 function resetPanel2fa(name){
-  if(!confirm("Reset 2FA for '"+name+"'? Their authenticator + recovery codes are cleared and sessions revoked."))return;
+  if(!confirmDlg("Reset 2FA for '"+name+"'? Their authenticator + recovery codes are cleared and sessions revoked."))return;
   api("/admin/panel/users/reset-2fa","POST",{username:name}).then(function(r){
     toast(r.doc.ok?name+" 2FA reset":(r.doc.error||"failed"),r.doc.ok);loadPanelAdmin();});
 }
@@ -752,9 +890,7 @@ function showGeneratedPw(elId,username,password,label){
 function copyGeneratedPw(btn){
   var el=btn.parentElement;
   var text="username: "+el.dataset.username+"\npassword: "+el.dataset.password+"\n";
-  if(navigator.clipboard&&navigator.clipboard.writeText)
-    navigator.clipboard.writeText(text).then(function(){toast("copied",true);},
-      function(){toast("copy failed — use Download",false);});
+  if(window.gwCopy)gwCopy(text,"Credentials",btn);
   else toast("copy unavailable — use Download",false);
 }
 function downloadGeneratedPw(btn){
@@ -768,8 +904,10 @@ function downloadGeneratedPw(btn){
   document.body.appendChild(a);a.click();a.remove();
   setTimeout(function(){URL.revokeObjectURL(a.href);},1000);
 }
-function createPanelUser(){
+function createPanelUser(btn){
   var name=$("cuName").value.trim().toLowerCase();
+  if(!/^[a-z_][a-z0-9_-]{0,31}$/.test(name)){toast("enter a valid username (lowercase, digits, _ or -)",false);$("cuName").focus();return;}
+  if(!$("cuGenPw").checked&&$("cuPw").value.length<8){toast("panel password must be at least 8 characters, or tick Generate",false);$("cuPw").focus();return;}
   var plan=$("cuPlan").value;
   var body={username:name,plan:plan,
     days:parseInt($("cuDays").value||"30",10)||30,
@@ -778,10 +916,10 @@ function createPanelUser(){
   if(plan==="owner"){
     if(!$("cuConfirmOwner").checked){
       toast("tick 'confirm owner' to create another owner",false);return;}
-    if(!confirm("Create '"+name+"' as OWNER with unlimited plan and full admin control?"))return;
+    if(!confirmDlg("Create '"+name+"' as OWNER with unlimited plan and full admin control?"))return;
     body.confirm=true;
   }
-  api("/admin/panel/users/create","POST",body).then(function(r){
+  busy(btn,"Creating…",function(){return api("/admin/panel/users/create","POST",body).then(function(r){
     var d=r.doc||{};
     if(d.ok){
       toast("user "+name+" created ("+plan+")",true);
@@ -793,10 +931,11 @@ function createPanelUser(){
       $("cuPw").value="";
       loadPanelAdmin();
     }else toast(d.error||("HTTP "+r.status),false);
-  });
+  }).catch(function(){toast("network error — user not created",false);});});
 }
-function assignVps(){
+function assignVps(btn){
   var name=$("avUser").value.trim().toLowerCase();
+  if(!name){toast("choose a panel user first",false);$("avUser").focus();return;}
   var body={username:name,plan:$("avSpec").value,
     disk_gb:parseInt($("avDisk").value||"5",10)||5,
     ssh_username:$("avSshUser").value.trim().toLowerCase()||name,
@@ -805,9 +944,9 @@ function assignVps(){
     comp:$("avComp").checked,
     note:$("avNote").value.trim()};
   if(!$("avGenPw").checked&&$("avPw").value)body.password=$("avPw").value;
-  if(!confirm("Assign a dedicated VPS ("+$("avSpec").value+", "+body.disk_gb+
+  if(!confirmDlg("Assign a dedicated VPS ("+$("avSpec").value+", "+body.disk_gb+
       " GB) to '"+name+"'? This creates a real paid Render service on your account."))return;
-  api("/admin/panel/vps/assign","POST",body).then(function(r){
+  busy(btn,"Assigning…",function(){return api("/admin/panel/vps/assign","POST",body).then(function(r){
     var d=r.doc||{};
     var o=d.order||{};
     if(d.ok||o.id){
@@ -822,7 +961,7 @@ function assignVps(){
       $("avPw").value="";
       loadVpsOrders();
     }else toast(d.error||("HTTP "+r.status),false);
-  });
+  }).catch(function(){toast("network error — VPS not assigned",false);});});
 }
 function panelServerAction(id,action){
   if(action==="delete"&&!confirm("Delete this panel server?"))return;
@@ -867,7 +1006,7 @@ def render_admin(status: dict) -> str:
       <span class="pill" data-online-pill role="status"><span class="dot"></span>Checking…</span>
       <span class="pill ok" id="pill"><span class="dot"></span>…</span>
       <a class="btn" href="/panel">Panel</a><a class="btn" href="/">Home</a>
-      <button class="btn pr" onclick="refreshStatus().then(refreshAdminUsers)">Refresh</button>
+      <button class="btn pr" id="adminRefresh" onclick="adminRefresh(this)">Refresh</button>
     </div>
   </header>
 
@@ -903,7 +1042,13 @@ def render_admin(status: dict) -> str:
     </aside>
 
     <main>
-      <div id="msg" class="msg"></div>
+      <div class="summary-grid" aria-label="Admin summary" style="margin-top:0">
+        <div class="summary-card"><div class="k">Panel users</div><div class="v" id="sumUsers">–</div><div class="s" id="sumUsersSub">loading…</div></div>
+        <div class="summary-card"><div class="k">Dedicated orders live / total</div><div class="v" id="sumOrders">–</div><div class="s" id="sumOrdersSub">loading…</div></div>
+        <div class="summary-card"><div class="k">Est. revenue / 30 days</div><div class="v" id="sumRevenue">–</div><div class="s" id="sumRevenueSub">from live dedicated orders</div></div>
+        <div class="summary-card"><div class="k">Bot servers running</div><div class="v" id="sumBots">–</div><div class="s" id="sumBotsSub">loading…</div></div>
+      </div>
+      <div id="msg" class="msg" role="status"></div>
 
       <section id="view-overview" class="view on">
         <div class="card2">
@@ -915,20 +1060,20 @@ def render_admin(status: dict) -> str:
             <div class="stat"><div class="k">Uptime</div><div class="v" id="stUptime">–</div></div>
           </div>
           <table class="t"><thead><tr><th>Component</th><th>PID</th><th>Restarts</th><th>Last restart</th><th></th></tr></thead>
-          <tbody id="compBody"></tbody></table>
+          <tbody id="compBody"><tr><td colspan="5" class="sub"><span class="spinner"></span> Loading components…</td></tr></tbody></table>
         </div>
         <div class="card2">
           <h2>Resources</h2>
-          <div class="stats" id="resBody"></div>
+          <div class="stats" id="resBody"><div class="skeleton" style="height:74px"></div><div class="skeleton" style="height:74px"></div></div>
         </div>
       </section>
 
       <section id="view-users" class="view">
         <div class="card2">
           <h2 id="fTitle">Add user</h2>
-          <div class="frm" id="fForm">
+          <form class="frm" id="fForm" novalidate>
             <input type="hidden" id="fEdit">
-            <div><label class="lbl" for="suName" style="margin-top:0">Username</label><input id="fName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" title="lowercase letters/digits/_/-" required></div>
+            <div><label class="lbl" for="fName" style="margin-top:0">Username</label><input id="fName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" title="lowercase letters/digits/_/-" required></div>
             <div><span class="lbl" style="margin-top:0">SSH public keys (one per line)</span><textarea id="fKeys" class="inp" placeholder="ssh-ed25519 AAAA... user@host"></textarea></div>
             <div><span class="lbl" style="margin-top:0">SSH password (min 12 chars; key and/or password required)</span>
             <input id="fPw" class="inp" type="password" autocomplete="new-password" placeholder="set / change SSH password">
@@ -940,26 +1085,31 @@ def render_admin(status: dict) -> str:
               <button type="submit" class="btn pr" id="fSubmit">Create user</button>
               <button type="button" class="btn" id="fCancel">Reset</button>
             </div>
-          </div>
+            <div id="fOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
+          </form>
         </div>
         <div class="card2" id="adminSshUsers">
           <h2>SSH users</h2>
+          <div class="toolbar"><input id="uSearch" class="inp search" type="search" placeholder="Search SSH users…" aria-label="Search SSH users" oninput="applyTableFilter('uBody','uSearch',null,'uEmpty')"></div>
           <div id="uNote"></div>
           <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Auth</th><th>Status</th><th>Actions</th></tr></thead>
-          <tbody id="uBody"></tbody></table>
+          <tbody id="uBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
+          <div class="empty-state" id="uEmpty" style="display:none;margin-top:10px"></div>
           <div class="sub" style="margin-top:10px">Delete keeps the user's data folder. Users from the GATEWAY_USERS env are managed in the Render dashboard, not here.</div>
         </div>
         <div class="card2" id="adminSignups">
           <h2>Pending signup requests</h2>
+          <div class="toolbar"><input id="sSearch" class="inp search" type="search" placeholder="Search signup requests…" aria-label="Search signup requests" oninput="applyTableFilter('sBody','sSearch',null,'sEmpty')"></div>
           <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Keys</th><th>Requested</th><th>Actions</th></tr></thead>
-          <tbody id="sBody"></tbody></table>
+          <tbody id="sBody"><tr><td colspan="5" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
+          <div class="empty-state" id="sEmpty" style="display:none;margin-top:10px"></div>
           <div class="sub" style="margin-top:10px">Public “Get an account” requests land here. Approve creates the isolated account with the requested key/quota; reject discards the request.</div>
         </div>
         <div class="card2">
           <h2>Create panel user (owner)</h2>
           <div class="sub" style="margin-bottom:10px">You create the account and assign the plan — no need for the customer to register. They log in at <span class="mono">/login</span> and can enable 2FA themselves. Creating another <b>owner</b> (unlimited + full admin control) needs your owner login (admin token cannot), the confirm tick, and — if <span class="mono">PANEL_OWNER_USERNAMES</span> is set — their name listed there.</div>
           <div class="frm">
-            <div><label class="lbl" for="suName" style="margin-top:0">Username</label><input id="cuName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="customer1"></div>
+            <div><label class="lbl" for="cuName" style="margin-top:0">Username</label><input id="cuName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="customer1"></div>
             <div><span class="lbl" style="margin-top:0">Panel password (min 8; or generate)</span>
             <input id="cuPw" class="inp" type="password" autocomplete="new-password" placeholder="set password">
             <label class="sub"><input type="checkbox" id="cuGenPw" checked> Generate password (shown once, copy/download)</label></div>
@@ -975,14 +1125,23 @@ def render_admin(status: dict) -> str:
               <div><span class="lbl" style="margin-top:0">Days</span><input id="cuDays" class="inp" type="number" min="1" max="3650" value="30" style="width:90px"></div>
               <label class="sub"><input type="checkbox" id="cuConfirmOwner"> Confirm owner creation</label>
             </div>
-            <div><button type="button" class="btn pr" onclick="createPanelUser()">Create user + assign plan</button></div>
+            <div><button type="button" class="btn pr" onclick="createPanelUser(this)">Create user + assign plan</button></div>
             <div id="cuOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
           </div>
         </div>
         <div class="card2" id="adminPanelUsers">
           <h2>Panel users (VPS + bot hosting)</h2>
+          <div class="toolbar">
+            <input id="pSearch" class="inp search" type="search" placeholder="Search panel users by name or plan…" aria-label="Search panel users" oninput="applyTableFilter('pBody','pSearch','pFilter','pEmpty')">
+            <select id="pFilter" class="inp" aria-label="Filter panel users" onchange="applyTableFilter('pBody','pSearch','pFilter','pEmpty')">
+              <option value="">All users</option><option value="active">Active</option>
+              <option value="suspended">Suspended</option><option value="owner">Owners</option>
+              <option value="2fa">2FA on</option><option value="no2fa">No 2FA</option>
+            </select>
+          </div>
           <table class="t"><thead><tr><th>User</th><th>Plan</th><th>Servers</th><th>Storage</th><th>Status</th><th>Actions</th></tr></thead>
-          <tbody id="pBody"></tbody></table>
+          <tbody id="pBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
+          <div class="empty-state" id="pEmpty" style="display:none;margin-top:10px"></div>
           <div class="sub" style="margin-top:10px">Owner (first registered user, or PANEL_OWNER_USERNAMES) has the unlimited Owner plan, full admin control from their panel login, and cannot be suspended, plan-set or deleted. Set plan activates a paid plan for the chosen days (manual payment). Suspend blocks login, stops bot servers and revokes sessions. Reset 2FA clears a locked-out user's authenticator + recovery codes and revokes sessions. Delete user stops/deletes their bot servers and workspaces, removes their SSH account (home data kept) and revokes sessions.</div>
         </div>
         <div class="card2">
@@ -1008,21 +1167,33 @@ def render_admin(status: dict) -> str:
             <label class="sub" style="margin-left:14px"><input type="checkbox" id="avComp" checked> Comp (record price $0)</label></div>
             <div><span class="lbl" style="margin-top:0">Note (optional)</span>
             <input id="avNote" class="inp" placeholder="e.g. paid cash / friend"></div>
-            <div><button type="button" class="btn pr" onclick="assignVps()">Assign dedicated VPS</button></div>
+            <div><button type="button" class="btn pr" onclick="assignVps(this)">Assign dedicated VPS</button></div>
             <div id="avOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
           </div>
         </div>
         <div class="card2" id="adminVpsOrders">
           <h2>Dedicated VPS orders (Render instances)</h2>
-          <div class="sub" id="vpsWarn" style="margin-bottom:10px">loading…</div>
+          <div class="sub" id="vpsWarn" style="margin-bottom:10px"><span class="spinner"></span> loading orders…</div>
+          <div class="toolbar">
+            <input id="vpsSearch" class="inp search" type="search" placeholder="Search orders by customer, SSH user or specs…" aria-label="Search dedicated VPS orders" oninput="applyTableFilter('vpsBody','vpsSearch','vpsFilter','vpsEmpty')">
+            <select id="vpsFilter" class="inp" aria-label="Filter orders by status" onchange="applyTableFilter('vpsBody','vpsSearch','vpsFilter','vpsEmpty')">
+              <option value="">All statuses</option><option value="live">Live</option>
+              <option value="pending_payment">Pending payment</option>
+              <option value="awaiting_setup">Awaiting setup</option>
+              <option value="provisioning">Provisioning</option>
+              <option value="suspended">Suspended</option>
+              <option value="failed">Failed</option><option value="deleted">Deleted</option>
+            </select>
+          </div>
           <table class="t"><thead><tr><th>Customer</th><th>Specs</th><th>Price / cost</th><th>Status</th><th>Termius</th><th>Actions</th></tr></thead>
-          <tbody id="vpsBody"></tbody></table>
+          <tbody id="vpsBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
+          <div class="empty-state" id="vpsEmpty" style="display:none;margin-top:10px"></div>
           <div class="sub" style="margin-top:10px">Each order is a separate paid Render service on your account. Approve/provision creates it (when auto-provision is off or setup was missing); suspend/resume/delete act on the Render service. Delete destroys the instance + disk.</div>
         </div>
         <div class="card2">
           <h2>Panel servers</h2>
           <table class="t"><thead><tr><th>Server</th><th>Type</th><th>Status</th><th>Actions</th></tr></thead>
-          <tbody id="psBody"></tbody></table>
+          <tbody id="psBody"><tr><td colspan="4" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
         </div>
       </section>
 
@@ -1030,12 +1201,12 @@ def render_admin(status: dict) -> str:
         <div class="card2">
           <h2>Processes</h2>
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
-            <button class="btn pr" onclick="loadProcesses()">Refresh</button>
+            <button class="btn pr" onclick="loadProcesses(this)">Refresh</button>
             <input id="procFilter" class="inp" style="width:220px" placeholder="filter command…" oninput="renderProcTable()">
             <label class="sub" style="font-size:12.5px"><input type="checkbox" id="procManaged" onchange="renderProcTable()"> managed only</label>
           </div>
           <table class="t"><thead><tr><th>PID</th><th>User</th><th>State</th><th>CPU s</th><th>Mem MB</th><th>Age</th><th>Command</th><th></th></tr></thead>
-          <tbody id="procBody"></tbody></table>
+          <tbody id="procBody"><tr><td colspan="8" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
           <div class="sub" style="margin-top:10px">Rows marked <span class="tag ok">managed</span> are gateway components — restart them from the Overview components table.</div>
         </div>
       </section>
@@ -1060,10 +1231,10 @@ def render_admin(status: dict) -> str:
               <option value="tailscale.log">tailscale.log</option>
             </select>
             <input id="logN" class="inp" type="number" min="10" max="2000" value="300" style="width:100px" title="line count">
-            <button class="btn pr" onclick="loadLogs()">Load</button>
+            <button class="btn pr" onclick="loadLogs(this)">Load</button>
             <button class="btn" onclick="setTimeout(loadLogs,2000)">Refresh in 2s</button>
           </div>
-          <div class="logbox" id="logBox" style="margin-top:12px">loading…</div>
+          <div class="logbox" id="logBox" style="margin-top:12px"><span class="spinner"></span> loading…</div>
         </div>
       </section>
 

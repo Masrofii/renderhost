@@ -5,11 +5,14 @@ CPU/RAM/disk come from gwcommon.allocated_specs(): finite cgroup limits,
 else VPS_* plan env from provisioning, else the host labelled "host shared"
 -- never the shared physical box passed off as the customer's VPS."""
 import json
+import math
 import os
 import platform
+import re
 import shutil
 import socket
 import sys
+import textwrap
 import time
 
 ART = [
@@ -54,7 +57,12 @@ def meminfo():
 
 
 def fmt(n):
-    n = float(n or 0)
+    try:
+        n = float(n or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+    if not math.isfinite(n) or n < 0:
+        n = 0.0
     for u in ("B", "KB", "MB", "GB", "TB"):
         if abs(n) < 1024 or u == "TB":
             return f"{n:.1f} {u}" if u != "B" else f"{int(n)} B"
@@ -62,8 +70,60 @@ def fmt(n):
 
 
 def bar(pct, width=20):
-    filled = max(0, min(width, round(pct / 100 * width)))
+    try:
+        width = max(1, min(40, int(width)))
+    except (TypeError, ValueError):
+        width = 20
+    try:
+        pct = float(pct or 0)
+    except (TypeError, ValueError):
+        pct = 0.0
+    if not math.isfinite(pct):
+        pct = 0.0
+    filled = max(0, min(width, round(max(0.0, min(100.0, pct)) / 100 * width)))
     return "█" * filled + "░" * (width - filled)
+
+
+def term_width():
+    try:
+        return max(20, shutil.get_terminal_size().columns)
+    except (OSError, ValueError):
+        return 80
+
+
+def wrap_row(row, width):
+    """Wrap a plain row to width, indenting continuations under the value."""
+    if width <= 0 or len(row) <= width:
+        return [row]
+    indent = " " * (row.index(":") + 2) if ":" in row[:24] else "  "
+    return textwrap.wrap(row, width=width, subsequent_indent=indent,
+                         break_long_words=True, break_on_hyphens=False) or [row]
+
+
+def dir_usage_capped(path, max_entries=20000):
+    """Fast home-usage sum: iterative, no symlink following, entry cap.
+    Returns (bytes, capped)."""
+    total = seen = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > max_entries:
+                return total, True
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    return total, False
 
 def allocated(host_mem_total, host_mem_used, disk_total, disk_used):
     try:
@@ -77,7 +137,7 @@ def allocated(host_mem_total, host_mem_used, disk_total, disk_used):
     def envf(key):
         try:
             v = float(os.environ.get(key) or 0)
-            return v if v > 0 else None
+            return v if math.isfinite(v) and v > 0 else None
         except ValueError:
             return None
     cores, ram_mb, disk_gb = envf("VPS_CPU_CORES"), envf("VPS_RAM_MB"), envf("VPS_DISK_GB")
@@ -103,9 +163,16 @@ def allocated(host_mem_total, host_mem_used, disk_total, disk_used):
 
 
 def main():
-    color = sys.stdout.isatty() and os.environ.get("TERM") not in ("", "dumb")
+    color = (sys.stdout.isatty()
+             and os.environ.get("TERM") not in ("", "dumb")
+             and "NO_COLOR" not in os.environ)
     g, b, r, d = (G, B, R, D) if color else ("", "", "", "")
+    width = term_width()
+    # Bars keep one consistent width per run, shrinking on narrow terms.
+    bar_w = 20 if width >= 100 else 14 if width >= 72 else 10
     user = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+        user = "user"
     os_name = "Debian GNU/Linux 12 (bookworm)"
     for line in read("/etc/os-release").splitlines():
         if line.startswith("PRETTY_NAME="):
@@ -147,21 +214,27 @@ def main():
     try:
         with open(os.path.join(data, "state", "public_ssh.json")) as f:
             doc = json.load(f)
-        if doc.get("host") and doc.get("port"):
-            relay = f"{doc['host']}:{doc['port']}"
-    except (OSError, ValueError):
+        host, port = str(doc.get("host") or ""), doc.get("port")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", host) \
+                and isinstance(port, int) and not isinstance(port, bool) \
+                and 1 <= port <= 65535:
+            relay = f"{host}:{port}"
+    except (OSError, ValueError, AttributeError):
         pass
     quota = ""
+    quota_pct = None
     try:
         with open(os.path.join(data, "config", "users.json")) as f:
             entry = (json.load(f).get(user) or {})
-        if entry.get("quota_mb"):
+        quota_mb = float(entry.get("quota_mb") or 0)
+        if math.isfinite(quota_mb) and quota_mb > 0:
             home = os.path.join(data, "users", user)
-            used_home = sum(os.path.getsize(os.path.join(dp, fn))
-                            for dp, _, fns in os.walk(home) for fn in fns
-                            if os.path.isfile(os.path.join(dp, fn)))
-            quota = f"{fmt(used_home)} / {entry['quota_mb']} MB"
-    except (OSError, ValueError):
+            used_home, capped = dir_usage_capped(home)
+            quota_bytes = quota_mb * 1048576
+            quota_pct = used_home * 100.0 / quota_bytes if quota_bytes else 0
+            quota = (f"{fmt(used_home)} / {fmt(quota_bytes)} "
+                     f"({quota_pct:.0f}%){'~' if capped else ''}")
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
     shell = os.path.basename(os.environ.get("SHELL", "bash"))
     cpu_lbl = (f"{cores} cores, host shared" if alloc["cpu_source"] == "host"
@@ -182,19 +255,43 @@ def main():
         f"{b}Kernel:{r} {platform.release()}",
         f"{b}Uptime:{r} {uptime}",
         f"{b}CPU:{r} {cpu or 'unknown'} ({cpu_lbl}) host load {load}",
-        f"{b}Memory:{r} {fmt(used)} / {fmt(total)} ({pct:.0f}%){mem_lbl} {g}{bar(pct)}{r}",
+        f"{b}Memory:{r} {fmt(used)} / {fmt(total)} ({pct:.0f}%){mem_lbl} {g}{bar(pct, bar_w)}{r}",
         f"{b}Swap:{r} {fmt(max(0, swap_total-swap_free))} / {fmt(swap_total)}",
-        f"{b}Disk ({data}):{r} {disk}{disk_lbl} {g}{bar(disk_pct)}{r}",
+        f"{b}Disk ({data}):{r} {disk}{disk_lbl} {g}{bar(disk_pct, bar_w)}{r}",
         f"{b}Shell:{r} {shell}",
     ]
     if quota:
-        rows.append(f"{b}Quota:{r} {quota}")
+        rows.append(f"{b}Quota:{r} {quota} {g}{bar(quota_pct or 0, bar_w)}{r}")
     if relay:
-        rows.append(f"{b}Termius:{r} {relay} user {user}")
+        rows.append(f"{b}Termius:{r} Host {relay.rsplit(':', 1)[0]} "
+                    f"Port {relay.rsplit(':', 1)[1]} user {user} "
+                    f"(relay can change; copy current from panel)")
     rows.append(f"{d}COMMANDOR VPS STUDIO · gw-neofetch{r}")
-    for i in range(max(len(ART), len(rows))):
-        left = ART[i] if i < len(ART) else " " * 29
-        right = rows[i] if i < len(rows) else ""
+    art_w = max(len(line) for line in ART)
+    if width < art_w + 58:
+        # Narrow terminal (phone Termius): art on top, rows full-width.
+        for line in ART:
+            print(f"{g}{line.rstrip()}{r}")
+        for row in rows:
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", row)
+            if len(plain) <= width:
+                print(row)
+            else:
+                # Wrap the plain text (colour codes would break widths).
+                for part in wrap_row(plain, width):
+                    print(part)
+        return
+    avail = width - art_w - 1
+    wrapped = []
+    for row in rows:
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", row)
+        if len(plain) <= avail:
+            wrapped.append(row)
+        else:
+            wrapped.extend(wrap_row(plain, avail))
+    for i in range(max(len(ART), len(wrapped))):
+        left = ART[i].ljust(art_w) if i < len(ART) else " " * art_w
+        right = wrapped[i] if i < len(wrapped) else ""
         print(f"{g}{left}{r} {right}")
 
 
