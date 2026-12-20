@@ -1780,6 +1780,135 @@ def main() -> int:
           all(x in _readme for x in ("COMMANDOR VPS STUDIO", "PANEL_PAYMENT_INFO",
               "VPS_AUTO_PROVISION", "PINGGY_TOKEN", "Termius", "Troubleshooting")))
 
+    # ---- child VPS identity: own name/host/specs, never main gateway ----
+    _ident_main = C.instance_identity({})
+    check("identity: main gateway keeps commandor domains",
+          _ident_main["is_child"] is False
+          and _ident_main["ssh_host"] == "ssh.commandor.my.id"
+          and _ident_main["web_host"] == "gateway.commandor.my.id"
+          and _ident_main["brand"] == "COMMANDOR VPS STUDIO")
+    _child_env = {"VPS_SINGLE_USER": "owner", "VPS_NAME": "vps-xpt-t-4254a8",
+                  "VPS_PLAN_NAME": "COLOSSUS MAX", "VPS_CPU_CORES": "12",
+                  "VPS_RAM_MB": "98304", "VPS_DISK_GB": "500",
+                  "PANEL_NAME": "SSH Gateway Panel",
+                  "RENDER_EXTERNAL_HOSTNAME": "vps-xpt-t-4254a8.onrender.com"}
+    _ident_child = C.instance_identity(_child_env)
+    check("identity: child uses Render hostname + own name, not main",
+          _ident_child["is_child"] is True
+          and _ident_child["web_host"] == "vps-xpt-t-4254a8.onrender.com"
+          and _ident_child["web_url"]
+              == "https://vps-xpt-t-4254a8.onrender.com"
+          and _ident_child["brand"] == "vps-xpt-t-4254a8"
+          and _ident_child["panel_name"] == "vps-xpt-t-4254a8"
+          and "commandor" not in str(_ident_child), str(_ident_child))
+    check("identity: custom domain wins, derived onrender fallback",
+          C.instance_identity(dict(_child_env,
+              PUBLIC_HOSTNAME="https://vps.example.com/panel"))["web_host"]
+              == "vps.example.com"
+          and C.instance_identity(dict(_child_env,
+              PANEL_DOMAIN="mine.example.org"))["web_host"]
+              == "mine.example.org"
+          and C.instance_identity({k: v for k, v in _child_env.items()
+              if k != "RENDER_EXTERNAL_HOSTNAME"})["web_host"]
+              == "vps-xpt-t-4254a8.onrender.com"
+          and C.instance_identity(dict(_child_env,
+              PANEL_NAME="Omar VPS"))["brand"] == "Omar VPS")
+    _id_keys = list(_child_env) + ["GW_CGROUP_ROOT", "PUBLIC_HOSTNAME",
+                                   "PANEL_DOMAIN", "TUNNEL_TOKEN",
+                                   "TS_AUTH_KEY", "TAILSCALE_AUTHKEY"]
+    _id_saved = {k: os.environ.get(k) for k in _id_keys}
+    _net_cache_saved = C.read_json(C.net_cache_file(), None)
+    try:
+        os.environ.update(_child_env)
+        os.environ["GW_CGROUP_ROOT"] = tempfile.mkdtemp(prefix="sshgw-id-cg-")
+        for _k in ("PUBLIC_HOSTNAME", "PANEL_DOMAIN", "TUNNEL_TOKEN",
+                   "TS_AUTH_KEY", "TAILSCALE_AUTHKEY"):
+            os.environ.pop(_k, None)
+        C.atomic_write_json(C.net_cache_file(), {
+            "ssh_host": "relay.example.net",
+            "web_host": "vps-xpt-t-4254a8.onrender.com",
+            "edge_ipv6": [], "edge_ipv4": [], "container_ipv6": [],
+            "egress_ip": "203.0.113.9", "egress_family": "ipv4",
+            "updated_at": time.time()}, mode=0o644)
+        C.write_public_ssh("relay.example.net", 35075)
+        _child_status = C.collect_status_offline(username="owner")
+        _cgw = _child_status["gateway"]
+        check("identity: child status hosts = own web + Termius relay SSH",
+              _cgw["is_child"] is True and _cgw["kind"] == "child"
+              and _cgw["web_host"] == "vps-xpt-t-4254a8.onrender.com"
+              and _cgw["ssh_host"] == "relay.example.net"
+              and _cgw["ssh_port"] == 35075
+              and _cgw["ssh_via"] == "termius-relay"
+              and _cgw["brand"] == "vps-xpt-t-4254a8"
+              and _cgw["plan_name"] == "COLOSSUS MAX"
+              and "commandor" not in json.dumps(_cgw), str(_cgw))
+        check("identity: child status resources allocated 12/96GB/500GB",
+              _child_status["resources"]["cpu_count"] == 12
+              and _child_status["resources"]["memory"]["total_mb"] == 98304.0
+              and _child_status["resources"]["disk"]["total_gb"] == 500.0
+              and _child_status["resources"]["hostname"]
+                  == "vps-xpt-t-4254a8")
+        _conn = C.connect_info("owner")
+        check("identity: child connect has no main fallbacks",
+              _conn["termius"]["host"] == "relay.example.net"
+              and _conn["cloudflared"] == "" and _conn["tailscale"] == ""
+              and "commandor" not in json.dumps(_conn), str(_conn))
+        # Stale screenshot status: main hosts + shared-host resources.
+        _stale = json.loads(json.dumps(_child_status))
+        _stale["gateway"].update({"ssh_host": "ssh.commandor.my.id",
+                                  "web_host": "gateway.commandor.my.id"})
+        _stale["resources"].update({"cpu_count": 32,
+                                    "hostname": "srv-dcjhr4s0916s73ast45g-x"})
+        _stale["resources"]["memory"].update(
+            {"total_bytes": int(123.2 * 1024 ** 3), "total_mb": 126139.0})
+        _child_motd = gwweb.render_motd(_stale, color=False, user="owner")
+        check("identity: MOTD own VPS + allocated, no fake host/main",
+              "vps-xpt-t-4254a8" in _child_motd
+              and "YOUR VPS" in _child_motd
+              and "COLOSSUS MAX" in _child_motd
+              and "12 vCPU (allocated)" in _child_motd
+              and "96.0 GB" in _child_motd
+              and "relay.example.net" in _child_motd
+              and "commandor.my.id" not in _child_motd
+              and "32 vCPU" not in _child_motd
+              and "123.2 GB" not in _child_motd, _child_motd[:600])
+        _child_page = gwweb.render_html(_stale)
+        check("identity: child landing own hero, no shop/signup/main",
+              "vps-xpt-t-4254a8" in _child_page
+              and "Your VPS address" in _child_page
+              and "COLOSSUS MAX" in _child_page
+              and "commandor.my.id" not in _child_page
+              and "COMMANDOR" not in _child_page
+              and 'id="signupForm"' not in _child_page
+              and "Dedicated VPS — choose" not in _child_page
+              and "32 vCPU" not in _child_page)
+        check("identity: child panel/auth/admin brand as itself",
+              "vps-xpt-t-4254a8" in P.render_dashboard()
+              and "COMMANDOR" not in P.render_dashboard()
+              and "vps-xpt-t-4254a8" in P.render_auth_page("login")
+              and "commandor.my.id" not in gwweb.render_admin(_stale)
+              and P.panel_name() == "vps-xpt-t-4254a8")
+        C.clear_public_ssh()
+    finally:
+        for _k, _v in _id_saved.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+        if _net_cache_saved is not None:
+            C.atomic_write_json(C.net_cache_file(), _net_cache_saved,
+                                mode=0o644)
+    _payload2 = R.build_create_payload(
+        {"id": "abc123def456", "user": "owner", "ssh_username": "owner",
+         "plan": "12c-96g", "disk_gb": 500, "pubkeys": [],
+         "password_hash": ""}, panel_name="SSH Gateway Panel")
+    _penv2 = {e["key"]: e["value"] for e in _payload2["envVars"]}
+    check("identity: provisioning PANEL_NAME=service name, autoDeploy yes",
+          _penv2.get("PANEL_NAME") == _payload2["name"]
+          and _penv2.get("VPS_NAME") == _payload2["name"]
+          and _payload2.get("autoDeploy") == "yes"
+          and "PUBLIC_HOSTNAME" not in _penv2, str(_penv2))
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

@@ -10,7 +10,25 @@ from __future__ import annotations
 
 import html
 
-BRAND = "COMMANDOR VPS STUDIO"
+import gwcommon as _C
+
+BRAND = "COMMANDOR VPS STUDIO"  # main gateway brand; child uses its own
+
+
+def brand() -> str:
+    """This instance's brand: main studio, or the child VPS's own name."""
+    try:
+        return _C.instance_identity()["brand"]
+    except Exception:
+        return BRAND
+
+
+def brand_html() -> str:
+    b = brand()
+    if b == BRAND:
+        return 'COMMANDOR <span>VPS STUDIO</span>'
+    return _esc(b) + ' <span>VPS</span>'
+
 
 FAVICON = (
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E"
@@ -383,20 +401,24 @@ SESSION_NAV_JS = r"""
 def topnav(active: str = "") -> str:
     def cls(name):
         return ' class="cta"' if name == active else ""
+    ident = _C.instance_identity()
+    shop_links = "" if ident["is_child"] else (
+        '<a href="/#plans">Plans</a><a href="/#dedicated">Dedicated VPS</a>')
+    register_link = "" if ident["is_child"] else (
+        '<a class="cta" href="/register">Register</a>')
     return f"""
 <header class="topnav"><div class="topnav-in">
-  <a class="brandmark" href="/" aria-label="COMMANDOR VPS STUDIO home">
+  <a class="brandmark" href="/" aria-label="{_esc(brand())} home">
     <span class="logo" aria-hidden="true">&gt;_</span>
-    <span style="color:var(--txt)">COMMANDOR <span>VPS STUDIO</span></span></a>
+    <span style="color:var(--txt)">{brand_html()}</span></a>
   <nav aria-label="Main">
     <a href="/"{cls('home')}>Home</a>
-    <a href="/#plans">Plans</a>
-    <a href="/#dedicated">Dedicated VPS</a>
+    {shop_links}
     <a href="/#status">Status</a>
     <a href="/#connect">Connect</a>
     <span id="sessionNav" style="display:contents">
       <a href="/login">Login</a>
-      <a class="cta" href="/register">Register</a>
+      {register_link}
     </span>
     <span class="pill" data-online-pill role="status"><span class="dot"></span>Checking…</span>
   </nav>
@@ -404,14 +426,26 @@ def topnav(active: str = "") -> str:
 
 
 def footer() -> str:
+    ident = _C.instance_identity()
+    if ident["is_child"]:
+        tagline = f"dedicated VPS · {_esc(ident['web_host'])}"
+        links = ('<a href="/">Home</a><a href="/#status">Status</a>'
+                 '<a href="/#connect">Connect</a><a href="/login">Login</a>'
+                 '<a href="/panel">Panel</a><a href="/admin">Admin</a>')
+    else:
+        tagline = "SSH VPS + bot hosting, one connected project"
+        links = ('<a href="/">Home</a><a href="/#plans">Plans</a>'
+                 '<a href="/#dedicated">Dedicated VPS</a>'
+                 '<a href="/#status">Status</a><a href="/#connect">Connect</a>'
+                 '<a href="/#signup">Request account</a>'
+                 '<a href="/login">Login</a><a href="/register">Register</a>'
+                 '<a href="/panel">Panel</a><a href="/admin">Admin</a>')
     return f"""
 <footer class="foot">
-  <div><strong style="color:var(--txt)">COMMANDOR <span style="color:var(--accent)">VPS STUDIO</span></strong>
-  · SSH VPS + bot hosting, one connected project</div>
+  <div><strong style="color:var(--txt)">{brand_html()}</strong>
+  · {tagline}</div>
   <nav aria-label="Footer">
-    <a href="/">Home</a><a href="/#plans">Plans</a><a href="/#dedicated">Dedicated VPS</a>
-    <a href="/#status">Status</a><a href="/#connect">Connect</a><a href="/#signup">Request account</a>
-    <a href="/login">Login</a><a href="/register">Register</a><a href="/panel">Panel</a><a href="/admin">Admin</a>
+    {links}
   </nav>
 </footer>
 <script>{UI_JS}</script>

@@ -1356,13 +1356,33 @@ class GatewayRuntime:
             })
         health.setdefault("interval_sec", C.health_interval_sec())
         health.setdefault("quota", {"interval_sec": C.quota_interval_sec(), "over_quota": []})
+        ident = C.instance_identity()
+        pub = relay.get("public_ssh") or {}
+        if ident["is_child"] and pub.get("host"):
+            ssh_host, ssh_port = pub["host"], int(pub.get("port") or 22)
+        else:
+            ssh_host, ssh_port = ident["ssh_host"], SSH_PORT
+        net = dict(net) if isinstance(net, dict) else {}
+        net.update({"ssh_host": ssh_host, "web_host": ident["web_host"],
+                    "web_url": ident["web_url"],
+                    "is_child": ident["is_child"],
+                    "instance_name": ident["name"]})
         return {
             "gateway": {
                 "version": C.VERSION,
-                "ssh_host": C.ssh_hostname(),
-                "web_host": C.web_hostname(),
-                "ssh_port": SSH_PORT,
-                "mode": "ssh-over-cloudflare-tunnel",
+                "ssh_host": ssh_host,
+                "web_host": ident["web_host"],
+                "web_url": ident["web_url"],
+                "ssh_port": ssh_port,
+                "ssh_via": ident["ssh_via"],
+                "mode": ident["mode"],
+                "kind": ident["kind"],
+                "is_child": ident["is_child"],
+                "name": ident["name"],
+                "brand": ident["brand"],
+                "panel_name": ident["panel_name"],
+                "plan_name": ident["plan_name"] or resources.get("plan_name"),
+                "custom_domain": ident["custom_domain"],
                 "generated_at": C.iso_time(),
             },
             "network": net,

@@ -94,12 +94,114 @@ def fingerprint_file() -> str:
     return os.path.join(state_dir(), "host_fingerprint.txt")
 
 
+_GENERIC_PANEL_NAMES = {"ssh gateway panel", "ssh gateway", "commandor vps studio",
+                        "vps studio", "panel"}
+
+
+def _clean_hostname(value) -> str:
+    """Hostname from a bare host, host:port, or URL; '' if not a hostname."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urllib.parse.urlparse(raw).hostname or ""
+    else:
+        raw = raw.split("/")[0].split("?")[0].split("#")[0]
+        raw = raw.rsplit("@", 1)[-1]
+        if raw.startswith("[") and "]" in raw:  # IPv6 literal: not a web host
+            return ""
+        raw = raw.split(":")[0]
+    raw = raw.strip().rstrip(".").lower()
+    if len(raw) > 253 or "_" in raw:
+        return ""
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*", raw):
+        return ""
+    return raw
+
+
+def _clean_label(value, limit: int = 60) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or "")).strip()[:limit]
+
+
+def is_child_instance(env: dict | None = None) -> bool:
+    """A dedicated buyer VPS (provisioned child), not the main gateway."""
+    env = os.environ if env is None else env
+    return bool(str(env.get("VPS_SINGLE_USER") or "").strip()
+                or str(env.get("VPS_NAME") or "").strip())
+
+
+def instance_identity(env: dict | None = None) -> dict:
+    """Who THIS instance is: main gateway vs a dedicated child VPS.
+
+    Child identity comes from its own env, never the main gateway's
+    domains: PUBLIC_HOSTNAME/PANEL_DOMAIN (custom domain the owner
+    attached) > RENDER_EXTERNAL_HOSTNAME/URL (Render-provided) >
+    <VPS_NAME>.onrender.com. SSH on a child is the Termius relay
+    host:port (see connect_info/status), not a commandor hostname.
+    The main gateway (no VPS env) keeps ssh/gateway.commandor.my.id
+    unless GATEWAY_SSH_HOSTNAME/GATEWAY_WEB_HOSTNAME override them.
+    """
+    env = os.environ if env is None else env
+    if not hasattr(env, "get"):
+        env = {}
+    child = is_child_instance(env)
+    vps_name = _clean_label(env.get("VPS_NAME"), 63)
+    if vps_name and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", vps_name):
+        vps_name = ""
+    plan_name = _clean_label(env.get("VPS_PLAN_NAME"))
+    panel_env = _clean_label(env.get("PANEL_NAME"))
+    custom_host = (_clean_hostname(env.get("PUBLIC_HOSTNAME"))
+                   or _clean_hostname(env.get("PANEL_DOMAIN")))
+    render_host = (_clean_hostname(env.get("RENDER_EXTERNAL_HOSTNAME"))
+                   or _clean_hostname(env.get("RENDER_EXTERNAL_URL")))
+    gw_web = _clean_hostname(env.get("GATEWAY_WEB_HOSTNAME"))
+    gw_ssh = _clean_hostname(env.get("GATEWAY_SSH_HOSTNAME"))
+    if child:
+        web_host = (custom_host or render_host
+                    or (gw_web if gw_web and gw_web != DEFAULT_WEB_HOST else "")
+                    or (f"{vps_name.lower()}.onrender.com" if vps_name else "")
+                    or DEFAULT_WEB_HOST)
+        # Relay host replaces this in status once known; until then the
+        # instance's own web host is the honest placeholder, never main's.
+        ssh_host = (gw_ssh if gw_ssh and gw_ssh != DEFAULT_SSH_HOST else web_host)
+        ssh_via = "termius-relay"
+        if panel_env and panel_env.lower() not in _GENERIC_PANEL_NAMES:
+            brand = panel_env
+        else:
+            brand = vps_name or plan_name or web_host.split(".")[0]
+        panel_name = brand
+        mode = "dedicated-vps"
+    else:
+        web_host = custom_host or gw_web or DEFAULT_WEB_HOST
+        ssh_host = gw_ssh or DEFAULT_SSH_HOST
+        ssh_via = "cloudflare-tunnel"
+        brand = "COMMANDOR VPS STUDIO"
+        panel_name = panel_env or "SSH Gateway Panel"
+        mode = "ssh-over-cloudflare-tunnel"
+    return {
+        "kind": "child" if child else "main",
+        "is_child": child,
+        "name": vps_name or web_host.split(".")[0],
+        "brand": brand,
+        "display_name": brand,
+        "panel_name": panel_name,
+        "plan_name": plan_name or None,
+        "web_host": web_host,
+        "web_url": f"https://{web_host}",
+        "ssh_host": ssh_host,
+        "ssh_via": ssh_via,
+        "custom_domain": bool(custom_host),
+        "render_host": render_host or None,
+        "mode": mode,
+    }
+
+
 def ssh_hostname() -> str:
-    return os.environ.get("GATEWAY_SSH_HOSTNAME", DEFAULT_SSH_HOST)
+    return instance_identity()["ssh_host"]
 
 
 def web_hostname() -> str:
-    return os.environ.get("GATEWAY_WEB_HOSTNAME", DEFAULT_WEB_HOST)
+    return instance_identity()["web_host"]
 
 
 def default_quota_mb() -> int:
@@ -1132,7 +1234,7 @@ def collect_network_info(timeout: float = 0.9) -> dict:
     web_host = web_hostname()
     edge_v6: list[str] = []
     edge_v4: list[str] = []
-    for host in (ssh_host, web_host):
+    for host in dict.fromkeys((ssh_host, web_host)):
         for ip in _doh_query(host, "AAAA", timeout):
             if ip not in edge_v6:
                 edge_v6.append(ip)
@@ -1140,9 +1242,13 @@ def collect_network_info(timeout: float = 0.9) -> dict:
             if ip not in edge_v4:
                 edge_v4.append(ip)
     egress_ip, egress_family = _egress_ip(timeout)
+    ident = instance_identity()
     return {
         "ssh_host": ssh_host,
         "web_host": web_host,
+        "web_url": ident["web_url"],
+        "is_child": ident["is_child"],
+        "instance_name": ident["name"],
         "edge_ipv6": edge_v6[:4],
         "edge_ipv4": edge_v4[:4],
         "container_ipv6": local_ipv6_addresses()[:4],
@@ -1166,6 +1272,11 @@ def refresh_net_cache(timeout: float = 0.9, write: bool = True) -> dict:
 
 def read_net_cache(max_age: float = 180.0, timeout: float = 0.8) -> dict:
     cached = read_json(net_cache_file(), None)
+    if isinstance(cached, dict) and (
+            cached.get("web_host") != web_hostname()
+            or (not is_child_instance()
+                and cached.get("ssh_host") != ssh_hostname())):
+        cached = None  # identity changed (e.g. child disk with main cache)
     if isinstance(cached, dict) and cached.get("edge_ipv6") is not None:
         try:
             age = time.time() - float(cached.get("updated_at", 0))
@@ -1652,7 +1763,13 @@ def tailscale_auth_key() -> str:
 
 def tailscale_hostname() -> str:
     host = os.environ.get("TAILSCALE_HOSTNAME", "").strip().lower()
-    return host if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", host or "") else "ssh-commandor"
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", host or ""):
+        return host
+    if is_child_instance():
+        slug = re.sub(r"[^a-z0-9-]+", "-",
+                      str(os.environ.get("VPS_NAME") or "vps").lower()).strip("-")
+        return slug[:63] or "vps"
+    return "ssh-commandor"
 
 
 def tailscale_configured() -> bool:
@@ -1828,7 +1945,12 @@ def connect_info(username: str = "user") -> dict:
     and Funnel ingress is TLS/SNI-routed). Then tailnet :2222 (needs
     the Tailscale app + same tailnet), cloudflared fallback last."""
     user = username or "user"
+    ident = instance_identity()
     ts = tailscale_address()
+    # Main keeps advertising its tailnet fallback; a child only when
+    # Tailscale is actually configured on the child (a stale fqdn file
+    # alone must not resurrect the main gateway's node).
+    ts_ready = (not ident["is_child"]) or tailscale_configured()
     node = ts.get("address") or f"{tailscale_hostname()}.<your-tailnet>.ts.net"
     funnel_port = int(ts.get("port") or tailscale_funnel_port())
     pub = public_ssh_address()
@@ -1845,22 +1967,31 @@ def connect_info(username: str = "user") -> dict:
     else:
         note = ("public endpoint starting… (Pinggy relay connecting; "
                 "refresh in a few seconds)" if pinggy_enabled() else
-                "public endpoint disabled (PINGGY_ENABLED=0); use the "
-                "tailnet or cloudflared fallback below")
+                "public endpoint disabled (PINGGY_ENABLED=0)"
+                + ("" if ident["is_child"] else
+                   "; use the tailnet or cloudflared fallback below"))
         termius = {"host": None, "port": None, "username": user,
                    "auth": "SSH password or key", "via": "starting",
                    "status": "starting", "note": note}
         ssh_cmd = ""
+    # A child has no Cloudflare tunnel / tailnet of its own unless the
+    # owner configured one: never advertise the main gateway's fallbacks.
+    cf_ready = bool(os.environ.get("TUNNEL_TOKEN", "").strip()) \
+        or not ident["is_child"]
     return {
         "termius": termius,
         "ssh": ssh_cmd,
-        "funnel": f"ssh -p {funnel_port} {user}@{node}",
-        "tailscale": f"ssh -p 2222 {user}@{node}",
+        "funnel": f"ssh -p {funnel_port} {user}@{node}" if ts_ready else "",
+        "tailscale": f"ssh -p 2222 {user}@{node}" if ts_ready else "",
         "cloudflared": ('ssh -o ProxyCommand="cloudflared access ssh --hostname %h" '
-                        f"{user}@{ssh_hostname()}"),
-        "node": node,
+                        f"{user}@{ssh_hostname()}") if cf_ready else "",
+        "node": node if ts_ready else "",
         "funnel_port": funnel_port,
         "public": pub,
+        "web_host": ident["web_host"],
+        "web_url": ident["web_url"],
+        "instance_name": ident["name"],
+        "is_child": ident["is_child"],
     }
 
 
@@ -1922,13 +2053,32 @@ def collect_status_offline(username: str | None = None) -> dict:
     summary = health_summary(health)
     health.setdefault("label", summary["label"])
     connect = connect_info(username or "user")
+    ident = instance_identity()
+    pub = public_ssh_address()
+    if ident["is_child"] and pub:
+        ssh_host, ssh_port = pub["host"], int(pub["port"])
+    else:
+        ssh_host, ssh_port = ident["ssh_host"], 22
+    net = dict(net) if isinstance(net, dict) else {}
+    net.update({"ssh_host": ssh_host, "web_host": ident["web_host"],
+                "web_url": ident["web_url"], "is_child": ident["is_child"],
+                "instance_name": ident["name"]})
     return {
         "gateway": {
             "version": VERSION,
-            "ssh_host": ssh_hostname(),
-            "web_host": web_hostname(),
-            "ssh_port": 22,
-            "mode": "ssh-over-cloudflare-tunnel",
+            "ssh_host": ssh_host,
+            "web_host": ident["web_host"],
+            "web_url": ident["web_url"],
+            "ssh_port": ssh_port,
+            "ssh_via": ident["ssh_via"],
+            "mode": ident["mode"],
+            "kind": ident["kind"],
+            "is_child": ident["is_child"],
+            "name": ident["name"],
+            "brand": ident["brand"],
+            "panel_name": ident["panel_name"],
+            "plan_name": ident["plan_name"],
+            "custom_domain": ident["custom_domain"],
             "generated_at": iso_time(),
         },
         "network": net,

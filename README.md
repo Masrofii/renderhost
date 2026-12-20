@@ -123,7 +123,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   like the other panel secrets) and is never returned by `/panel/api/me`
   (only `twofa_enabled`), logged, or shown again after setup. Set
   `PANEL_NAME` to change the issuer name shown in the authenticator app
-  (default `SSH Gateway Panel`).
+  (main default `SSH Gateway Panel`; dedicated children are provisioned
+  with `PANEL_NAME=<service name>` so they brand as themselves).
 - **Easy Termius connect (no client apps) — Pinggy public TCP relay**:
   `gateway.py` supervises an `ssh` client (`openssh-client` in the image)
   running `ssh -p 443 -R0:127.0.0.1:22 tcp@free.pinggy.io` (free) or
@@ -184,7 +185,9 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `VPS_AUTO_PROVISION` | no | Default `1`: buy = provision immediately (real paid Render service per buy, max 1/customer). `0` = buys wait `pending_payment` for owner approve after manual payment |
 | `VPS_CATALOG_JSON` | no | Override sell prices/labels, e.g. `{"starter":{"price_usd":8}}` |
 | `GATEWAY_PASSWORD_HASHES_JSON` | child only | Seed SSH password hashes `{"user":"$6$…"}` set by the main panel on dedicated-VPS children; materialized into `password_hashes.json` (0600) on first boot, then the file wins |
-| `VPS_SINGLE_USER` | child only | The one SSH customer on a dedicated-VPS child instance (informational) |
+| `VPS_SINGLE_USER` | child only | The one SSH customer on a dedicated-VPS child instance; with `VPS_NAME` it marks the instance as a child, so landing/MOTD/status brand as that VPS (own hostname, Termius relay SSH address, allocated specs), never as the main gateway |
+| `PUBLIC_HOSTNAME` / `PANEL_DOMAIN` | child optional | Custom domain attached to this instance (e.g. `vps.example.com`); wins over the Render hostname in landing/MOTD/status. Set it in Render after attaching the domain there |
+| `RENDER_EXTERNAL_HOSTNAME` / `RENDER_EXTERNAL_URL` | set by Render | This service's own public hostname/URL; child identity uses it automatically — do not set it manually |
 | `VPS_NAME` / `VPS_PLAN_NAME` / `VPS_CPU_CORES` / `VPS_RAM_MB` / `VPS_DISK_GB` | child only, set at provisioning | Allocated plan specs: neofetch/Monitor/MOTD show these (or finite cgroup limits, which win), never the shared host under the container; no plan env + no cgroup limit = host values labelled `host shared` |
 | `TS_AUTH_KEY` | optional | Tailscale auth key for tailscaled (Funnel :443 + tailnet serve :2222). Preferred name; set this one on Render. Use a reusable key |
 | `TAILSCALE_AUTHKEY` | optional | Legacy alias for the same key — either name works, `TS_AUTH_KEY` wins if both set |
@@ -199,8 +202,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 | `PORT` | set by Render | Public HTTP port Render routes to; the app also binds `GATEWAY_HTTP_TUNNEL_PORT` |
 | `GATEWAY_HTTP_TUNNEL_PORT` | no | Local HTTP port behind the Cloudflare Tunnel (default 8080) |
 | `GATEWAY_DATA_DIR` | no | Persistent data root (default `/data`; point the Render disk mount here) |
-| `GATEWAY_SSH_HOSTNAME` | no | Public SSH hostname shown in connect info (default `ssh.commandor.my.id`) |
-| `GATEWAY_WEB_HOSTNAME` | no | Public web hostname shown in connect info (default `gateway.commandor.my.id`) |
+| `GATEWAY_SSH_HOSTNAME` | main only | Public SSH hostname shown in connect info (main default `ssh.commandor.my.id`; ignored on a child unless set to a non-main host) |
+| `GATEWAY_WEB_HOSTNAME` | main only | Public web hostname shown in connect info (main default `gateway.commandor.my.id`; on a child, `PUBLIC_HOSTNAME`/`PANEL_DOMAIN` then `RENDER_EXTERNAL_HOSTNAME` win) |
 | `GW_CGROUP_ROOT` | no (debug/tests) | Override the cgroup root read for allocated CPU/RAM limits (default `/sys/fs/cgroup`) |
 | `TSNET_DIR` | no | Legacy tsnet sidecar state dir (default `$GATEWAY_DATA_DIR/tsnet-gw`) |
 | `NO_COLOR` | no | Set (any value) to disable ANSI colour in MOTD/neofetch |

@@ -266,7 +266,22 @@ def main():
         rows.append(f"{b}Termius:{r} Host {relay.rsplit(':', 1)[0]} "
                     f"Port {relay.rsplit(':', 1)[1]} user {user} "
                     f"(relay can change; copy current from panel)")
-    rows.append(f"{d}COMMANDOR VPS STUDIO · gw-neofetch{r}")
+    brand = "COMMANDOR VPS STUDIO"
+    web_host = ""
+    try:
+        import gwcommon as _gw
+        _ident = _gw.instance_identity()
+        brand, web_host = _ident["brand"], _ident["web_host"]
+    except Exception:
+        if os.environ.get("VPS_NAME"):
+            brand = os.environ["VPS_NAME"].strip()[:63]
+            web_host = (os.environ.get("PUBLIC_HOSTNAME")
+                        or os.environ.get("PANEL_DOMAIN")
+                        or os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+                        or (brand + ".onrender.com"))
+    if web_host and os.environ.get("VPS_NAME"):
+        rows.append(f"{b}Web:{r} https://{web_host}/panel")
+    rows.append(f"{d}{brand} · gw-neofetch{r}")
     art_w = max(len(line) for line in ART)
     if width < art_w + 58:
         # Narrow terminal (phone Termius): art on top, rows full-width.

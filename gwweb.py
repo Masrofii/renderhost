@@ -37,14 +37,63 @@ def _component_tag(label: str, ok: bool, detail: str = "") -> str:
 
 
 # --------------------------------------------------------------------------- MOTD
+def _identity_and_hosts(status: dict):
+    """(identity, ssh_host, web_host); child ignores main-gateway hosts
+    that may linger in a stale status/net cache."""
+    gw = status.get("gateway", {}) or {}
+    net = status.get("network", {}) or {}
+    ident = C.instance_identity()
+    if ident["is_child"]:
+        pub = ((status.get("relay") or {}).get("public_ssh") or {})
+        term = (((status.get("relay") or {}).get("connect") or {})
+                .get("termius") or {})
+        ssh_host = pub.get("host") or term.get("host") or ident["ssh_host"]
+        return ident, str(ssh_host), ident["web_host"]
+    ssh_host = gw.get("ssh_host") or net.get("ssh_host") or ident["ssh_host"]
+    web_host = gw.get("web_host") or net.get("web_host") or ident["web_host"]
+    return ident, str(ssh_host), str(web_host)
+
+
+def _allocated_resources(status: dict) -> dict:
+    """Resources with allocated specs enforced on a child, even if the
+    status payload was built by old code showing the shared host."""
+    res = dict(status.get("resources", {}) or {})
+    if not C.is_child_instance():
+        return res
+    alloc = C.allocated_specs(
+        disk_total=(res.get("disk") or {}).get("total_bytes"),
+        disk_used=(res.get("disk") or {}).get("used_bytes"))
+    if alloc["label"] != "allocated":
+        return res
+    mem = dict(res.get("memory") or {})
+    mem.update({"total_bytes": alloc["ram_total_bytes"],
+                "used_bytes": alloc["ram_used_bytes"],
+                "total_mb": round(alloc["ram_total_bytes"] / 1048576.0, 0),
+                "used_mb": round(alloc["ram_used_bytes"] / 1048576.0, 0),
+                "percent": alloc["ram_percent"], "source": alloc["ram_source"]})
+    disk = dict(res.get("disk") or {})
+    disk.update({"total_bytes": alloc["disk_total_bytes"],
+                 "used_bytes": alloc["disk_used_bytes"],
+                 "total_gb": round(alloc["disk_total_bytes"] / 1073741824.0, 1),
+                 "used_gb": round(alloc["disk_used_bytes"] / 1073741824.0, 1),
+                 "percent": alloc["disk_percent"],
+                 "source": alloc["disk_source"]})
+    res.update({"hostname": alloc["display_host"],
+                "cpu_count": alloc["cpu_cores"],
+                "cpu_source": alloc["cpu_source"],
+                "plan_name": alloc["plan_name"],
+                "shared_host": False, "specs_label": "allocated",
+                "allocated": alloc, "memory": mem, "disk": disk})
+    return res
+
+
 def render_motd(status: dict, color: bool = False, user: str | None = None) -> str:
     net = status.get("network", {}) or {}
-    res = status.get("resources", {}) or {}
+    res = _allocated_resources(status)
     health = status.get("health", {}) or {}
     users = status.get("users", []) or []
-    gw = status.get("gateway", {}) or {}
-    ssh_host = gw.get("ssh_host") or net.get("ssh_host") or C.ssh_hostname()
-    web_host = gw.get("web_host") or net.get("web_host") or C.web_hostname()
+    ident, ssh_host, web_host = _identity_and_hosts(status)
+    child = ident["is_child"]
     cur = user or status.get("current_user")
     mem = res.get("memory", {}) or {}
     disk = res.get("disk", {}) or {}
@@ -80,7 +129,8 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
     line = "═" * 78
     out: list[str] = []
     out.append(paint("1;36", "╔" + line + "╗"))
-    title = "  SSH GATEWAY  ·  " + ssh_host + "  ·  " + web_host
+    title = ("  " + ident["brand"] + "  ·  " + web_host if child
+             else "  SSH GATEWAY  ·  " + ssh_host + "  ·  " + web_host)
     out.append(paint("1;36", "║") + paint("1;36", title.ljust(78)) + paint("1;36", "║"))
     out.append(paint("1;36", "╚" + line + "╝"))
     if user_entry:
@@ -88,13 +138,29 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
     elif cur:
         out.append(paint("1;32", f"  ● Authenticated: {cur}"))
     out.append("")
-    out.append(paint("1;34", "  [ STATIC ADDRESS & IPv6 ]"))
-    out.append(f"  SSH address    : {paint('1;37', ssh_host)}  (port 22 via Cloudflare Tunnel)")
-    out.append(f"  Web login      : https://{web_host}")
-    out.append(f"  Edge IPv6      : {paint('1;36', edge_v6)}")
-    out.append(f"  Edge IPv4      : {edge_v4}")
-    out.append(f"  Container IPv6 : {cont_v6}")
-    out.append(f"  Container egress: {egress} ({egress_family})")
+    conn0 = ((status.get("relay") or {}).get("connect")
+             or C.connect_info(cur or "user"))
+    term0 = conn0.get("termius") or {}
+    if child:
+        out.append(paint("1;34", "  [ YOUR VPS ]"))
+        if ident.get("plan_name"):
+            out.append(f"  Plan           : {ident['plan_name']}")
+        if term0.get("host") and term0.get("port"):
+            out.append(f"  SSH address    : {paint('1;37', str(term0['host']))}  "
+                       f"(Termius relay, port {term0['port']})")
+        else:
+            out.append("  SSH address    : Termius relay starting… "
+                       "(current host/port in your panel)")
+        out.append(f"  Web panel      : https://{web_host}/panel")
+        out.append(f"  Container egress: {egress} ({egress_family})")
+    else:
+        out.append(paint("1;34", "  [ STATIC ADDRESS & IPv6 ]"))
+        out.append(f"  SSH address    : {paint('1;37', ssh_host)}  (port 22 via Cloudflare Tunnel)")
+        out.append(f"  Web login      : https://{web_host}")
+        out.append(f"  Edge IPv6      : {paint('1;36', edge_v6)}")
+        out.append(f"  Edge IPv4      : {edge_v4}")
+        out.append(f"  Container IPv6 : {cont_v6}")
+        out.append(f"  Container egress: {egress} ({egress_family})")
     out.append("")
     out.append(paint("1;34", "  [ RESOURCES ]"))
     out.append(f"  Host           : {res.get('hostname', '?')}  ·  kernel {res.get('kernel', '?')}  ·  up {C.format_duration(res.get('uptime_seconds', 0))}")
@@ -114,7 +180,10 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
     status_txt = paint("1;32", "HEALTHY") if ok else paint("1;31", "DEGRADED")
     out.append(f"  Overall        : {status_txt}  ·  deep check every {interval}s  ·  checks={checks} repairs={repairs}")
     out.append(f"  Last check     : {last_check}  ·  next {health.get('next_check_iso') or 'pending'}")
-    out.append(f"  Components     : sshd={'up' if sshd_ok else 'down'}  cloudflared={'up' if cf_ok else 'down'}  quota-monitor={C.quota_interval_sec():g}s")
+    if child:
+        out.append(f"  Components     : sshd={'up' if sshd_ok else 'down'}  quota-monitor={C.quota_interval_sec():g}s")
+    else:
+        out.append(f"  Components     : sshd={'up' if sshd_ok else 'down'}  cloudflared={'up' if cf_ok else 'down'}  quota-monitor={C.quota_interval_sec():g}s")
     out.append(f"  Last repair    : {repair_txt}")
     fp = status.get("host_key_fingerprint") or "(starting)"
     out.append(f"  Host key       : {fp}  (verify with: ssh-keygen -lf known_hosts / -F {ssh_host})")
@@ -131,8 +200,10 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
             out.append(f"    Note: {term.get('note')}")
     else:
         out.append(f"    Termius: {term.get('note') or 'public endpoint starting…'}")
-    out.append(f"    On your tailnet: {conn.get('tailscale')}")
-    out.append(f"    Fallback: {conn.get('cloudflared')}")
+    if conn.get('tailscale'):
+        out.append(f"    On your tailnet: {conn.get('tailscale')}")
+    if conn.get('cloudflared'):
+        out.append(f"    Fallback: {conn.get('cloudflared')}")
     out.append("  Tools preinstalled: neofetch (gw-neofetch, instant RAM/CPU/disk) git curl wget nano vim htop zip unzip python3 pip node npm")
     out.append("  No apt/sudo (non-root): pip install --user <pkg> · npm install -g --prefix ~/.local <pkg>")
     out.append("  Inside: `gw-status` shows this screen · `df -h /data` · `du -sh ~` · `exit` logs out")
@@ -223,12 +294,12 @@ LANDING_JS = r"""
 
 def render_html(status: dict) -> str:
     net = status.get("network", {}) or {}
-    res = status.get("resources", {}) or {}
+    res = _allocated_resources(status)
     health = status.get("health", {}) or {}
     users = status.get("users", []) or []
     gw = status.get("gateway", {}) or {}
-    ssh_host = gw.get("ssh_host") or C.ssh_hostname()
-    web_host = gw.get("web_host") or C.web_hostname()
+    ident, ssh_host, web_host = _identity_and_hosts(status)
+    child = ident["is_child"]
     mem = res.get("memory", {}) or {}
     disk = res.get("disk", {}) or {}
     load = res.get("load", [0, 0, 0]) or [0, 0, 0]
@@ -293,7 +364,9 @@ def render_html(status: dict) -> str:
 
     components = (
         _component_tag("sshd", bool(sshd_c.get("alive")), f"pid {sshd_c.get('pid') or '—'}")
-        + _component_tag("cloudflared", bool(cf_c.get("alive")), "tunnel " + ("ready" if cf_c.get("tunnel_ready") else "connecting"))
+        + ("" if child else _component_tag(
+            "cloudflared", bool(cf_c.get("alive")),
+            "tunnel " + ("ready" if cf_c.get("tunnel_ready") else "connecting")))
         + _component_tag("http", http_ok)
         + _component_tag("quota monitor", True, f"{C.quota_interval_sec():g}s")
     )
@@ -302,28 +375,53 @@ def render_html(status: dict) -> str:
     pub = relay.get("public_ssh", {}) or {}
     relay_txt = (f"Termius relay live · {pub.get('host')}:{pub.get('port')}"
                  if pub.get("host") else "Termius relay starting…")
-    body = f"""
-{gwui.topnav('home')}
-<div class="wrap">
-  <header class="pagehead">
-    <div>
-      <h1 style="font-size:26px">Live status <span class="ar">· الحالة المباشرة</span></h1>
-      <div class="sub">{_esc(relay_txt)} · {_esc(len(users))} isolated account(s) ·
-      {_esc(ssh_host)} · self-repairing</div>
+    if child:
+        cta_row = ('<a class="btn pr" href="/panel">Open my panel</a>'
+                   '<a class="btn" href="/login">Login</a>'
+                   '<a class="btn" href="/#connect">How to connect</a>'
+                   '<a class="btn" href="/#status">Status</a>')
+        address_card = f"""
+    <div class="card">
+      <h2>Your VPS address</h2>
+      <div class="big" id="sshHost">{_esc(web_host)}</div>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('sshHost').innerText,'VPS address',this)">Copy VPS address</button>
+      <div class="sub" style="margin-top:4px">{_esc(ident['brand'])}"""
+        address_card += (f" · {_esc(ident['plan_name'])}" if ident.get("plan_name") else "")
+        address_card += f""" — this is your dedicated instance, with its own panel and disk.</div>
+      <span class="lbl">Web panel</span>
+      <div class="addr">https://{_esc(web_host)}/panel</div>
+      <span class="lbl">SSH (Termius relay)</span>
+      <div class="addr">{_esc(relay_txt)}</div>
+      <span class="lbl">Container egress</span>
+      <div class="addr">egress {_esc(egress)} ({_esc(egress_family)})</div>
     </div>
-    {status_pill}
-  </header>
-  <div class="cta-row" aria-label="Get started" style="margin:4px 0 16px">
-    <a class="btn pr" href="/register">Create free account</a>
-    <a class="btn" href="/panel">Open panel</a>
-    <a class="btn" href="/#plans">See plans</a>
-    <a class="btn" href="/#dedicated">Dedicated VPS</a>
-    <a class="btn" href="/#signup">Request SSH account</a>
-    <a class="btn" href="/#connect">How to connect</a>
-  </div>
-
-  {gwpanel.render_landing_section()}
-  <div class="grid2" id="status">
+"""
+    else:
+        cta_row = ('<a class="btn pr" href="/register">Create free account</a>'
+                   '<a class="btn" href="/panel">Open panel</a>'
+                   '<a class="btn" href="/#plans">See plans</a>'
+                   '<a class="btn" href="/#dedicated">Dedicated VPS</a>'
+                   '<a class="btn" href="/#signup">Request SSH account</a>'
+                   '<a class="btn" href="/#connect">How to connect</a>')
+        address_card = None  # filled from the template block below
+    fallback_blocks = ""
+    if conn.get("tailscale"):
+        fallback_blocks += f"""
+      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
+        <strong style="color:var(--txt)">2. On your tailnet:</strong>
+      </div>
+      <pre class="cmd" id="tsCmd">{_esc(conn.get('tailscale'))}</pre>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('tsCmd').innerText,'Tailnet command',this)">Copy tailnet command</button>"""
+    if conn.get("cloudflared"):
+        fallback_blocks += f"""
+      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
+        <strong style="color:var(--txt)">3. Cloudflare fallback:</strong>
+        client needs <span class="mono" style="color:#a5f3fc">cloudflared</span>. Run:
+      </div>
+      <pre class="cmd" id="cfCmd">{_esc(conn.get('cloudflared'))}</pre>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('cfCmd').innerText,'Cloudflare command',this)">Copy fallback command</button>"""
+    if address_card is None:
+        address_card = f"""
     <div class="card">
       <h2>Static address &amp; IPv6 <span class="ar">· العنوان الثابت وعنوان IPv6</span></h2>
       <div class="big" id="sshHost">{_esc(ssh_host)}</div>
@@ -339,41 +437,8 @@ def render_html(status: dict) -> str:
       <span class="lbl">Web status page</span>
       <div class="addr">https://{_esc(web_host)}</div>
     </div>
-
-    <div class="card" id="connect">
-      <h2>SSH connection <span class="ar">· طريقة الاتصال</span></h2>
-      <div style="font-size:13px;color:var(--muted);line-height:1.7">
-        <strong style="color:var(--txt)">1. Termius easy connect (recommended):</strong>
-        no Tailscale app, no cloudflared on your PC/phone. Add a host in Termius:
-      </div>
-      <pre class="cmd" id="termiusBlock">{termius_block}</pre>
-      <button type="button" class="copy" onclick="gwCopy(document.getElementById('termiusBlock').innerText,'Termius settings',this)">Copy Termius settings</button>
-      <div style="font-size:12px;color:var(--muted);line-height:1.6">{termius_note}</div>
-      <pre class="cmd" id="sshcmd">{_esc(conn.get('ssh'))}</pre>
-      <button type="button" class="copy" onclick="gwCopy(document.getElementById('sshcmd').innerText,'SSH command',this)">Copy command</button>
-      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
-        <strong style="color:var(--txt)">2. On your tailnet:</strong>
-      </div>
-      <pre class="cmd" id="tsCmd">{_esc(conn.get('tailscale'))}</pre>
-      <button type="button" class="copy" onclick="gwCopy(document.getElementById('tsCmd').innerText,'Tailnet command',this)">Copy tailnet command</button>
-      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-top:10px">
-        <strong style="color:var(--txt)">3. Cloudflare fallback:</strong>
-        client needs <span class="mono" style="color:#a5f3fc">cloudflared</span>. Run:
-      </div>
-      <pre class="cmd" id="cfCmd">{_esc(conn.get('cloudflared'))}</pre>
-      <button type="button" class="copy" onclick="gwCopy(document.getElementById('cfCmd').innerText,'Cloudflare command',this)">Copy fallback command</button>
-      <div class="sub" style="margin-top:12px;line-height:1.7">
-        Authentication: SSH password or public key (root disabled). Panel login can add 2FA.<br>
-        Every account is isolated in its own home with forwarding disabled.<br>
-        Tools preinstalled: neofetch (gw-neofetch), git, curl, wget, nano, vim, htop, zip, python3+pip, node+npm.
-        No apt/sudo inside — use <span class="mono">pip install --user</span> / <span class="mono">npm --prefix ~/.local</span>.
-      </div>
-      <span class="lbl">Host key fingerprint</span>
-      <div class="addr" id="hostFp" style="font-size:12px">{_esc(fp)}</div>
-      <button type="button" class="copy" onclick="gwCopy(document.getElementById('hostFp').innerText,'Host key fingerprint',this)">Copy fingerprint</button>
-    </div>
-
-    <div class="card" id="signup">
+"""
+    signup_card = "" if child else f"""    <div class="card" id="signup">
       <h2>Get an account <span class="ar">· طلب حساب</span></h2>
       <div class="sub" style="line-height:1.7;margin-bottom:10px">
         Request an isolated SSH account with your public key. This only sends a
@@ -405,6 +470,49 @@ def render_html(status: dict) -> str:
       </form>
     </div>
 
+"""
+    body = f"""
+{gwui.topnav('home')}
+<div class="wrap">
+  <header class="pagehead">
+    <div>
+      <h1 style="font-size:26px">Live status <span class="ar">· الحالة المباشرة</span></h1>
+      <div class="sub">{_esc(relay_txt)} · {_esc(len(users))} isolated account(s) ·
+      {_esc(web_host if child else ssh_host)} · self-repairing</div>
+    </div>
+    {status_pill}
+  </header>
+  <div class="cta-row" aria-label="Get started" style="margin:4px 0 16px">
+    {cta_row}
+  </div>
+
+  {gwpanel.render_landing_section()}
+  <div class="grid2" id="status">
+    {address_card}
+    <div class="card" id="connect">
+      <h2>SSH connection <span class="ar">· طريقة الاتصال</span></h2>
+      <div style="font-size:13px;color:var(--muted);line-height:1.7">
+        <strong style="color:var(--txt)">1. Termius easy connect (recommended):</strong>
+        no Tailscale app, no cloudflared on your PC/phone. Add a host in Termius:
+      </div>
+      <pre class="cmd" id="termiusBlock">{termius_block}</pre>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('termiusBlock').innerText,'Termius settings',this)">Copy Termius settings</button>
+      <div style="font-size:12px;color:var(--muted);line-height:1.6">{termius_note}</div>
+      <pre class="cmd" id="sshcmd">{_esc(conn.get('ssh'))}</pre>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('sshcmd').innerText,'SSH command',this)">Copy command</button>
+      {fallback_blocks}
+      <div class="sub" style="margin-top:12px;line-height:1.7">
+        Authentication: SSH password or public key (root disabled). Panel login can add 2FA.<br>
+        Every account is isolated in its own home with forwarding disabled.<br>
+        Tools preinstalled: neofetch (gw-neofetch), git, curl, wget, nano, vim, htop, zip, python3+pip, node+npm.
+        No apt/sudo inside — use <span class="mono">pip install --user</span> / <span class="mono">npm --prefix ~/.local</span>.
+      </div>
+      <span class="lbl">Host key fingerprint</span>
+      <div class="addr" id="hostFp" style="font-size:12px">{_esc(fp)}</div>
+      <button type="button" class="copy" onclick="gwCopy(document.getElementById('hostFp').innerText,'Host key fingerprint',this)">Copy fingerprint</button>
+    </div>
+
+    {signup_card}
     <div class="card">
       <h2>Resources <span class="ar">· الموارد</span></h2>
       <div class="stats">
@@ -434,20 +542,20 @@ def render_html(status: dict) -> str:
         <div class="k">Next check</div><div class="mono">{_esc(next_check)}</div>
         <div class="k">Checks / repairs</div><div class="mono">{_esc(checks)} checks · {_esc(repairs)} auto-repairs</div>
         <div class="k">Last repair</div><div>{_esc(repair_txt)}</div>
-        <div class="k">Self-repair policy</div><div>Crashed sshd/cloudflared restarted within ~1s; hung/unready components restarted by the deep check.</div>
+        <div class="k">Self-repair policy</div><div>Crashed components restarted within ~1s; hung/unready components restarted by the deep check.</div>
       </div>
     </div>
   </div>
 
   <div class="sub" style="text-align:center;margin-top:18px">
-    COMMANDOR VPS STUDIO v{_esc(gw.get('version', C.VERSION))} · live data refreshes every 15s ·
+    {_esc(ident['brand'])} v{_esc(gw.get('version', C.VERSION))} · live data refreshes every 15s ·
     {_esc(gw.get('generated_at', ''))}<br>
     Open-source trust: verify the host key fingerprint on first connect.</div>
   {gwui.footer()}
 </div>
 <script>{LANDING_JS}</script>
 """
-    return (gwui.head("COMMANDOR VPS STUDIO · " + str(ssh_host))
+    return (gwui.head(ident["brand"] + " · " + str(web_host if child else ssh_host))
             + "<body>" + body + "</body></html>")
 
 
@@ -578,13 +686,15 @@ function renderStatus(s){
         "<button type='button' class='copy' onclick=\"gwCopy(document.getElementById('cmd1').innerText,'SSH command',this)\">Copy SSH command</button>"
       : "<pre class='cmd'>"+esc(term.note||"public endpoint starting…")+"</pre>")+
     (term.note?"<div class='sub'>"+esc(term.note)+"</div>":"");
-  conn+="<span class='lbl'>2. On your tailnet</span><pre class='cmd' id='cmd2'>"+esc(connInfo.tailscale||"")+"</pre>"+
+  if(connInfo.tailscale)conn+="<span class='lbl'>2. On your tailnet</span><pre class='cmd' id='cmd2'>"+esc(connInfo.tailscale)+"</pre>"+
     "<button type='button' class='copy' onclick=\"gwCopy(document.getElementById('cmd2').innerText,'Tailnet command',this)\">Copy tailnet command</button>";
-  conn+="<span class='lbl'>3. Cloudflare fallback (needs cloudflared on client)</span>"+
-    "<pre class='cmd' id='cmd3'>"+esc(connInfo.cloudflared||"")+"</pre>"+
+  if(connInfo.cloudflared)conn+="<span class='lbl'>3. Cloudflare fallback (needs cloudflared on client)</span>"+
+    "<pre class='cmd' id='cmd3'>"+esc(connInfo.cloudflared)+"</pre>"+
     "<button type='button' class='copy' onclick=\"gwCopy(document.getElementById('cmd3').innerText,'Cloudflare command',this)\">Copy fallback command</button>"+
     "<div class='sub'>or local listener: cloudflared access tcp --hostname "+esc(gw.ssh_host||"")+" --url 127.0.0.1:2222 then Termius 127.0.0.1:2222</div>";
-  conn+="<span class='lbl'>SSH address</span><div class='addr'>"+esc(gw.ssh_host||"")+" (port 22 via Cloudflare Tunnel)</div>";
+  conn+="<span class='lbl'>SSH address</span><div class='addr'>"+esc(gw.ssh_host||"")+
+    (gw.is_child?(" (Termius relay"+(gw.ssh_port?(", port "+esc(gw.ssh_port)):"")+")")
+                :" (port 22 via Cloudflare Tunnel)")+"</div>";
   conn+="<span class='lbl'>Web</span><div class='addr'>https://"+esc(gw.web_host||"")+"</div>";
   conn+="<span class='lbl'>Edge IPv6 / IPv4</span><div class='addr'>"+esc((net.edge_ipv6||[]).join(", ")||"—")+" · "+esc((net.edge_ipv4||[]).join(", ")||"—")+"</div>";
   conn+="<span class='lbl'>Host key fingerprint</span><div class='addr' style='font-size:12px'>"+esc(s.host_key_fingerprint||"(starting)")+"</div>";
@@ -982,7 +1092,12 @@ document.addEventListener("DOMContentLoaded",init);
 
 def render_admin(status: dict) -> str:
     """Hosted single-page admin manager for the gateway (token-gated API)."""
-    gw = status.get("gateway", {}) or {}
+    gw = dict(status.get("gateway", {}) or {})
+    ident, _ssh, _web = _identity_and_hosts(status)
+    if ident["is_child"]:
+        gw.update({"ssh_host": _ssh, "web_host": _web, "is_child": True,
+                   "brand": ident["brand"], "name": ident["name"]})
+        status = dict(status, gateway=gw)
     ts = status.get("relay", {}).get("tailscale", {}) or {}
     if ts.get("configured"):
         ts_note = (" · Tailscale relay ON: " + str(ts.get("address")) + " :443"
@@ -999,8 +1114,8 @@ def render_admin(status: dict) -> str:
 <div class="wrap" style="max-width:1360px">
   <header class="pagehead">
     <div>
-      <h1 style="font-size:26px">Admin · COMMANDOR <span style="color:var(--accent)">VPS STUDIO</span></h1>
-      <div class="sub">SSH Gateway Manager · {_esc(gw.get('web_host', ''))} · owner control for users, plans, dedicated VPS and diagnostics</div>
+      <h1 style="font-size:26px">Admin · {gwui.brand_html()}</h1>
+      <div class="sub">{_esc(ident['brand'] + ' manager' if ident['is_child'] else 'SSH Gateway Manager')} · {_esc(gw.get('web_host', ''))} · owner control for users, plans, dedicated VPS and diagnostics</div>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <span class="pill" data-online-pill role="status"><span class="dot"></span>Checking…</span>
@@ -1012,7 +1127,7 @@ def render_admin(status: dict) -> str:
 
   <div class="layout">
     <aside class="side">
-      <div class="brand">COMMANDOR<br><span>VPS STUDIO</span></div>
+      <div class="brand">{gwui.brand_html()}</div>
       <nav class="nav" aria-label="Admin sections">
         <a href="#view-overview" data-view="overview" class="on">▣ Overview</a>
         <a href="#adminPanelUsers" data-view="users" data-target="adminPanelUsers">⛁ Users</a>
@@ -1248,14 +1363,14 @@ def render_admin(status: dict) -> str:
   </div>
 
   <div class="sub" style="text-align:center;margin-top:18px">
-    COMMANDOR VPS STUDIO Admin · v{_esc(gw.get('version', C.VERSION))} · Render Frankfurt{relay_note}<br>
+    {_esc(ident['brand'])} Admin · v{_esc(gw.get('version', C.VERSION))}{relay_note}<br>
     Host key: verify before first connect — trust on first use is your responsibility.</div>
   {gwui.footer()}
 </div>
 <script>window.GW_INITIAL = {initial};</script>
 <script>{ADMIN_JS}</script>
 """
-    return (gwui.head("Admin · COMMANDOR VPS STUDIO")
+    return (gwui.head("Admin · " + gwui.brand())
             + "<body>" + body + "</body></html>")
 
 

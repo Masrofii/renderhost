@@ -122,7 +122,8 @@ def _token_hash(token: str) -> str:
 
 # ---------------------------------------------------------- TOTP 2FA (RFC 6238)
 def panel_name() -> str:
-    return os.environ.get("PANEL_NAME", "").strip() or "SSH Gateway Panel"
+    # Child: its own instance name (2FA issuer too), never the main brand.
+    return C.instance_identity()["panel_name"]
 
 
 def _b32_decode(secret: str) -> bytes:
@@ -1836,6 +1837,29 @@ def _page(title: str, body: str) -> str:
 
 
 def render_landing_section() -> str:
+    ident = C.instance_identity()
+    if ident["is_child"]:
+        alloc = C.allocated_specs()
+        specs = (f"{alloc['cpu_cores']} CPU · "
+                 f"{C.format_bytes(alloc['ram_total_bytes'])} RAM · "
+                 f"{C.format_bytes(alloc['disk_total_bytes'])} disk"
+                 if alloc["label"] == "allocated" else "dedicated instance")
+        plan = (f" · {_esc(ident['plan_name'])}" if ident.get("plan_name")
+                else "")
+        return f"""
+<section class="card hero" id="home" style="margin-bottom:16px">
+  <h1>{_esc(ident['brand'])} <span>VPS</span></h1>
+  <div class="sub" style="font-size:16px;color:var(--txt)">Your dedicated VPS{plan} — {specs}.</div>
+  <div class="sub">This is your own instance at <b>{_esc(ident['web_host'])}</b>:
+  Terminal · File Explorer · Hosting · Monitor, with your SSH login and
+  Termius endpoint in the panel. Allocated specs only — no shared-host numbers.</div>
+  <div class="row" style="justify-content:flex-start;margin-top:14px">
+    <a class="btn pr" href="/panel">Open my panel</a>
+    <a class="btn" href="/login">Login</a>
+    <a class="btn" href="/#connect">Termius connect</a>
+  </div>
+</section>
+"""
     cards = []
     for key, plan in PLANS.items():
         price = "Free" if plan["price_usd"] == 0 else f"${plan['price_usd']}<span class='sub'>/30 days</span>"
@@ -1886,7 +1910,7 @@ own disk and SSH login. Payment is manual{(': ' + _esc(pay)) if pay else ''}.</d
 def render_auth_page(mode: str) -> str:
     is_login = mode == "login"
     if not is_login and not registration_enabled():
-        return _page("Registration disabled · COMMANDOR VPS STUDIO", """
+        return _page("Registration disabled · " + gwui.brand(), """
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>Registration disabled</h1>
   <div class="sub">Signups are closed on this panel (dedicated instance).
@@ -1904,7 +1928,7 @@ def render_auth_page(mode: str) -> str:
 <style>{PANEL_EXTRA_CSS}</style>
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>{title}</h1>
-  <div class="sub">COMMANDOR VPS STUDIO · SSH VPS + bot hosting</div>
+  <div class="sub">{_esc(gwui.brand())} · {_esc(C.instance_identity()["web_host"])}</div>
   <form id="authForm" novalidate>
     <label for="username">Username</label>
     <input class="inp" id="username" pattern="[a-z_][a-z0-9_-]{{0,31}}" required autocomplete="username" aria-describedby="usernameErr">
@@ -1986,7 +2010,7 @@ $('twofaForm').addEventListener('submit',function(e){{
     setMsg('msg2','✗ Network error — check your connection and try again.');}});
 }});
 </script>"""
-    return _page(title + " · COMMANDOR VPS STUDIO", body)
+    return _page(title + " · " + gwui.brand(), body)
 
 
 DASHBOARD_JS = r"""
@@ -2226,7 +2250,7 @@ function renderServers(){
         ? "Host: "+esc(t.host)+"\nPort: "+esc(t.port)+"\nUsername: "+esc(t.username)+"\nAuth: "+esc(t.auth||"SSH password or key")+"\n\n"+esc(s.connect.ssh)
         : esc(t.note||"public endpoint starting…");
       html+="<div class='sub'><b>Termius easy connect</b> — no Tailscale/cloudflared app:</div>"+
-        "<pre>"+termBlock+"\nTailnet: "+esc(s.connect.tailscale)+"\nFallback: "+esc(s.connect.cloudflared)+"</pre>"+
+        "<pre>"+termBlock+(s.connect.tailscale?"\nTailnet: "+esc(s.connect.tailscale):"")+(s.connect.cloudflared?"\nFallback: "+esc(s.connect.cloudflared):"")+"</pre>"+
         "<div class='row' style='justify-content:flex-start'><button class='btn pr' onclick=\"copyServerConn('"+s.id+"',this)\">Copy all connection details</button>"+
         "<button class='btn' onclick=\"showView('terminal')\">Termius steps</button></div>"+
         (t.note?"<div class='sub'>"+esc(t.note)+"</div>":"")+
@@ -2541,7 +2565,7 @@ function renderTerminal(){
       html+="<div class='card' style='margin-top:0'><div class='row'><h2 style='margin:0'>"+
         esc(sv.name)+" · Termius</h2><span class='tag'>◐ Relay starting</span></div>"+
         "<div class='relayline'>Public endpoint starting… it usually appears within a few seconds. "+
-        "Meanwhile the tailnet / cloudflared fallbacks are in Hosting.</div>"+
+        "Refresh in a few seconds — the current host/port appears here.</div>"+
         "<button class='btn pr' onclick=\"refreshRelay(this)\">Refresh relay status</button></div>";
     }
   });
@@ -2754,7 +2778,7 @@ def render_dashboard() -> str:
 <style>{PANEL_EXTRA_CSS}</style>
 <div class="studio">
 <aside class="sidebar">
-  <div class="brand">COMMANDOR<br><span>VPS STUDIO</span></div>
+  <div class="brand">{gwui.brand_html()}</div>
   <button class="navbtn" id="nav-terminal" onclick="showView('terminal')"><span class="dot"></span>Terminal</button>
   <button class="navbtn" id="nav-files" onclick="showView('files')"><span class="dot"></span>File Explorer</button>
   <button class="navbtn" id="nav-hosting" onclick="showView('hosting')"><span class="dot"></span>Hosting</button>
@@ -2911,4 +2935,4 @@ Generate a password for me (shown once)</label>
 </div>
 {_ui_js_tag()}
 <script>{DASHBOARD_JS}</script>"""
-    return gwui.head("COMMANDOR VPS STUDIO · Panel") + f"<body>{body}</body></html>"
+    return gwui.head(gwui.brand() + " · Panel") + f"<body>{body}</body></html>"

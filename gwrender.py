@@ -519,7 +519,12 @@ def build_create_payload(order: dict, owner_usernames: str = "",
         {"key": "PANEL_REGISTRATION", "value": "off"},
         {"key": "PINGGY_ENABLED", "value": "1"},
         {"key": "VPS_SINGLE_USER", "value": ssh_user},
-        {"key": "PANEL_NAME", "value": (re.sub(r"[\x00-\x1f\x7f]+", " ", str(panel_name or "")).strip()[:60] or "SSH Gateway Panel")},
+        # Child identity is its OWN name, never the main panel's brand:
+        # landing/MOTD/2FA issuer show the service name (plan separately
+        # in VPS_PLAN_NAME). Hostname comes from Render at runtime
+        # (RENDER_EXTERNAL_HOSTNAME); PUBLIC_HOSTNAME/PANEL_DOMAIN can be
+        # set later if the owner attaches a custom domain.
+        {"key": "PANEL_NAME", "value": name},
         {"key": "VPS_NAME", "value": name},
         {"key": "VPS_PLAN_NAME", "value": str(spec.get("label") or order.get("plan") or "")},
         {"key": "VPS_CPU_CORES", "value": cpu_cores},

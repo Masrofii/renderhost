@@ -191,7 +191,7 @@ def run_interactive() -> int:
         sys.stdout.write(gwweb.render_motd(status, color=color, user=username))
         sys.stdout.flush()
     except Exception as exc:  # never block login because of MOTD issues
-        sys.stdout.write(f"SSH Gateway · {C.ssh_hostname()} · {username} (MOTD error: {exc})\n")
+        sys.stdout.write(f"{C.instance_identity()['brand']} · {C.web_hostname()} · {username} (MOTD error: {exc})\n")
         sys.stdout.flush()
     env = os.environ.copy()
     env["GW_QUOTA_MB"] = str(quota_mb)
