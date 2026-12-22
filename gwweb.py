@@ -328,6 +328,19 @@ def render_html(status: dict) -> str:
             or C.connect_info("<username>"))
     term = conn.get("termius") or {}
     ts_host = conn.get("node") or "ssh-commandor.<your-tailnet>.ts.net"
+    if child:
+        endpoint_note = ("<strong style='color:var(--txt)'>Current endpoint:</strong> "
+                         "the Termius host/port above is the current free relay "
+                         "address — it can rotate when the relay reconnects, so "
+                         "always copy the current one from here or your panel. "
+                         f"Your stable address is your web/panel address: {_esc(web_host)}.")
+    else:
+        endpoint_note = ("<strong style='color:var(--txt)'>Current endpoint:</strong> "
+                         "the Termius host/port above is the current free relay "
+                         "address — it can rotate when the relay reconnects, so "
+                         "always copy the current one from here or your panel. "
+                         f"The stable SSH address is {_esc(ssh_host)} via the "
+                         "tailnet / cloudflared fallbacks below.")
     if term.get("host") and term.get("port"):
         termius_block = (f"Host: {_esc(term.get('host'))}\nPort: {_esc(term.get('port'))}\n"
                          "Username: &lt;username&gt;\nAuth: SSH password or key")
@@ -376,10 +389,6 @@ def render_html(status: dict) -> str:
     relay_txt = (f"Termius relay live · {pub.get('host')}:{pub.get('port')}"
                  if pub.get("host") else "Termius relay starting…")
     if child:
-        cta_row = ('<a class="btn pr" href="/panel">Open my panel</a>'
-                   '<a class="btn" href="/login">Login</a>'
-                   '<a class="btn" href="/#connect">How to connect</a>'
-                   '<a class="btn" href="/#status">Status</a>')
         address_card = f"""
     <div class="card">
       <h2>Your VPS address</h2>
@@ -397,12 +406,6 @@ def render_html(status: dict) -> str:
     </div>
 """
     else:
-        cta_row = ('<a class="btn pr" href="/register">Create free account</a>'
-                   '<a class="btn" href="/panel">Open panel</a>'
-                   '<a class="btn" href="/#plans">See plans</a>'
-                   '<a class="btn" href="/#dedicated">Dedicated VPS</a>'
-                   '<a class="btn" href="/#signup">Request SSH account</a>'
-                   '<a class="btn" href="/#connect">How to connect</a>')
         address_card = None  # filled from the template block below
     fallback_blocks = ""
     if conn.get("tailscale"):
@@ -438,10 +441,11 @@ def render_html(status: dict) -> str:
       <div class="addr">https://{_esc(web_host)}</div>
     </div>
 """
-    signup_card = "" if child else f"""    <div class="card" id="signup">
+    signup_card = "" if child else f"""    <section class="landing-section"><div class="card" id="signup">
       <h2>Get an account <span class="ar">· طلب حساب</span></h2>
       <div class="sub" style="line-height:1.7;margin-bottom:10px">
-        Request an isolated SSH account with your public key. This only sends a
+        Want the panel (SSH VPS + bot hosting)? <a href="/register">Register a panel account</a> instead.
+        This form requests an isolated SSH account with your public key. This only sends a
         request — an admin must approve it before you can log in. This signup
         form is key-only (no root); panel SSH VPS accounts can also use a
         password. Generate a key with
@@ -468,26 +472,24 @@ def render_html(status: dict) -> str:
         </div>
         <div id="suMsg" class="msg" role="status"></div>
       </form>
-    </div>
+    </div></section>
 
 """
     body = f"""
 {gwui.topnav('home')}
 <div class="wrap">
-  <header class="pagehead">
-    <div>
-      <h1 style="font-size:26px">Live status <span class="ar">· الحالة المباشرة</span></h1>
-      <div class="sub">{_esc(relay_txt)} · {_esc(len(users))} isolated account(s) ·
-      {_esc(web_host if child else ssh_host)} · self-repairing</div>
-    </div>
-    {status_pill}
-  </header>
-  <div class="cta-row" aria-label="Get started" style="margin:4px 0 16px">
-    {cta_row}
-  </div>
+  {gwpanel.render_landing_hero()}
 
-  {gwpanel.render_landing_section()}
-  <div class="grid2" id="status">
+  <section class="landing-section" id="status">
+    <header class="pagehead" style="margin-top:0">
+      <div>
+        <h2 style="font-size:22px;margin:0">Live status <span class="ar">· الحالة المباشرة</span></h2>
+        <div class="sub">{_esc(relay_txt)} · {_esc(len(users))} isolated account(s) ·
+        {_esc(web_host if child else ssh_host)} · self-repairing</div>
+      </div>
+      {status_pill}
+    </header>
+    <div class="grid2">
     {address_card}
     <div class="card" id="connect">
       <h2>SSH connection <span class="ar">· طريقة الاتصال</span></h2>
@@ -498,6 +500,7 @@ def render_html(status: dict) -> str:
       <pre class="cmd" id="termiusBlock">{termius_block}</pre>
       <button type="button" class="copy" onclick="gwCopy(document.getElementById('termiusBlock').innerText,'Termius settings',this)">Copy Termius settings</button>
       <div style="font-size:12px;color:var(--muted);line-height:1.6">{termius_note}</div>
+      <div style="font-size:12.5px;color:var(--muted);line-height:1.7;margin-top:8px">{endpoint_note}</div>
       <pre class="cmd" id="sshcmd">{_esc(conn.get('ssh'))}</pre>
       <button type="button" class="copy" onclick="gwCopy(document.getElementById('sshcmd').innerText,'SSH command',this)">Copy command</button>
       {fallback_blocks}
@@ -511,30 +514,31 @@ def render_html(status: dict) -> str:
       <div class="addr" id="hostFp" style="font-size:12px">{_esc(fp)}</div>
       <button type="button" class="copy" onclick="gwCopy(document.getElementById('hostFp').innerText,'Host key fingerprint',this)">Copy fingerprint</button>
     </div>
-
-    {signup_card}
-    <div class="card">
-      <h2>Resources <span class="ar">· الموارد</span></h2>
-      <div class="stats">
-        <div class="stat"><div class="k">CPU</div><div class="v">{_esc(res.get('cpu_count', '?'))} vCPU</div><div class="s">{_esc(res.get('plan_name') or res.get('specs_label') or 'allocated')} · load {load[0]} · {load[1]} · {load[2]}</div></div>
-        <div class="stat"><div class="k">Uptime</div><div class="v">{_esc(C.format_duration(res.get('uptime_seconds', 0)))}</div><div class="s">{_esc(res.get('kernel', '?'))}</div></div>
-        <div class="stat full"><div class="row"><span class="k">Memory</span><span class="mono" style="font-size:12px">{_esc(mem.get('used_mb', 0))} / {_esc(mem.get('total_mb', 0))} MB · {_esc(mem.get('percent', 0))}%</span></div>{_meter(mem.get('percent', 0))}</div>
-        <div class="stat full"><div class="row"><span class="k">Disk {_esc(disk.get('mount', '/data'))}</span><span class="mono" style="font-size:12px">{_esc(disk.get('used_gb', 0))} / {_esc(disk.get('total_gb', 0))} GB · {_esc(disk.get('percent', 0))}%</span></div>{_meter(disk.get('percent', 0))}</div>
-      </div>
-      <div class="sub" style="margin-top:11px">{_esc(res.get('hostname', '?'))} · {_esc(res.get('cpu_model', '?'))} · Python {_esc(res.get('python', '?'))}</div>
     </div>
 
-    <div class="card">
-      <h2>Isolated accounts &amp; quotas <span class="ar">· الحسابات والحصص</span></h2>
-      <div class="users">{''.join(user_cards)}</div>
-      <div class="sub" style="margin-top:11px;line-height:1.7">
-        Per-file write limit + total-folder quota checked every {C.quota_interval_sec():g}s.
-        Exceeding a quota ends the session; next login opens a restricted cleanup shell to delete files.
+    <details class="card">
+      <summary>Server details — resources, accounts &amp; health</summary>
+      <div class="grid2">
+      <div>
+        <h2 style="margin-top:14px">Resources <span class="ar">· الموارد</span></h2>
+        <div class="stats">
+          <div class="stat"><div class="k">CPU</div><div class="v">{_esc(res.get('cpu_count', '?'))} vCPU</div><div class="s">{_esc(res.get('plan_name') or res.get('specs_label') or 'allocated')} · load {load[0]} · {load[1]} · {load[2]}</div></div>
+          <div class="stat"><div class="k">Uptime</div><div class="v">{_esc(C.format_duration(res.get('uptime_seconds', 0)))}</div><div class="s">{_esc(res.get('kernel', '?'))}</div></div>
+          <div class="stat full"><div class="row"><span class="k">Memory</span><span class="mono" style="font-size:12px">{_esc(mem.get('used_mb', 0))} / {_esc(mem.get('total_mb', 0))} MB · {_esc(mem.get('percent', 0))}%</span></div>{_meter(mem.get('percent', 0))}</div>
+          <div class="stat full"><div class="row"><span class="k">Disk {_esc(disk.get('mount', '/data'))}</span><span class="mono" style="font-size:12px">{_esc(disk.get('used_gb', 0))} / {_esc(disk.get('total_gb', 0))} GB · {_esc(disk.get('percent', 0))}%</span></div>{_meter(disk.get('percent', 0))}</div>
+        </div>
+        <div class="sub" style="margin-top:11px">{_esc(res.get('hostname', '?'))} · {_esc(res.get('cpu_model', '?'))} · Python {_esc(res.get('python', '?'))}</div>
       </div>
-    </div>
-
-    <div class="card full">
-      <h2>Health check &amp; auto-repair <span class="ar">· الفحص الدوري والإصلاح الذاتي</span></h2>
+      <div>
+        <h2 style="margin-top:14px">Isolated accounts &amp; quotas <span class="ar">· الحسابات والحصص</span></h2>
+        <div class="users">{''.join(user_cards)}</div>
+        <div class="sub" style="margin-top:11px;line-height:1.7">
+          Per-file write limit + total-folder quota checked every {C.quota_interval_sec():g}s.
+          Exceeding a quota ends the session; next login opens a restricted cleanup shell to delete files.
+        </div>
+      </div>
+      </div>
+      <h2 style="margin-top:16px">Health check &amp; auto-repair <span class="ar">· الفحص الدوري والإصلاح الذاتي</span></h2>
       <div class="tags">{components}</div>
       <div class="kv" style="margin-top:13px">
         <div class="k">Deep check interval</div><div>every {_esc(interval)} seconds (per-minute watchdog)</div>
@@ -544,8 +548,15 @@ def render_html(status: dict) -> str:
         <div class="k">Last repair</div><div>{_esc(repair_txt)}</div>
         <div class="k">Self-repair policy</div><div>Crashed components restarted within ~1s; hung/unready components restarted by the deep check.</div>
       </div>
-    </div>
-  </div>
+    </details>
+  </section>
+
+  {gwpanel.render_landing_plans()}
+  {gwpanel.render_landing_dedicated()}
+  {gwpanel.render_landing_how()}
+  {gwpanel.render_landing_features()}
+  {signup_card}
+  {gwpanel.render_landing_faq()}
 
   <div class="sub" style="text-align:center;margin-top:18px">
     {_esc(ident['brand'])} v{_esc(gw.get('version', C.VERSION))} · live data refreshes every 15s ·
@@ -565,7 +576,7 @@ ADMIN_JS = r"""
 var TKEY = "gwAdminToken";
 function $(id){return document.getElementById(id);}
 function token(){return localStorage.getItem(TKEY)||"";}
-function esc(s){var d=document.createElement("span");d.textContent=(s==null?"":String(s));return d.innerHTML;}
+function esc(s){var d=document.createElement("span");d.textContent=(s==null?"":String(s));return d.innerHTML.replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 function fmtBytes(n){n=+n||0;if(!isFinite(n))return "?";var u=["B","KB","MB","GB","TB"];var i=0;while(n>=1024&&i<u.length-1){n/=1024;i++;}return n.toFixed(n<10&&i>0?1:0)+" "+u[i];}
 function fmtDur(s){s=Math.max(0,Math.floor(+s||0));var d=Math.floor(s/86400);s%=86400;var h=Math.floor(s/3600);s%=3600;var m=Math.floor(s/60);var ss=s%60;if(d)return d+"d "+h+"h "+m+"m";if(h)return h+"h "+m+"m";if(m)return m+"m "+ss+"s";return ss+"s";}
 function setMsg(txt,ok){var el=$("msg");el.textContent=txt||"";el.className="msg "+(ok?"ok":"err");}
@@ -722,7 +733,7 @@ function refreshAdminUsers(){
             "<button class='btn' onclick='editUser(\""+esc(u.name)+"\")'>Edit</button> "+
             "<button class='btn dng' onclick='delUser(\""+esc(u.name)+"\")'>Delete</button>")+"</td></tr>";
     });
-    $("uBody").innerHTML=body||emptyRow(6,"No SSH users yet","Add one with the form above, or approve a signup request.");
+    $("uBody").innerHTML=body||emptyRow(6,"No SSH users yet","Add one with the Add user form below, or approve a signup request.");
     window._adminUsers=doc.users||[];$("uNote").innerHTML="";
     applyTableFilter("uBody","uSearch",null,"uEmpty");
   });
@@ -888,7 +899,7 @@ function loadPanelAdmin(){
         (u.twofa_enabled?" <span class='tag ok'>2FA</span>":" <span class='sub'>no 2FA</span>")+"</td>"+
         "<td style='white-space:nowrap'>"+actions+"</td></tr>";
     });
-    $("pBody").innerHTML=body||emptyRow(6,"No panel users yet","Create one with the Create panel user form above.");
+    $("pBody").innerHTML=body||emptyRow(6,"No panel users yet","Create one with the Create panel user form below.");
     applyTableFilter("pBody","pSearch","pFilter","pEmpty");
     var dl=$("panelUserList");
     if(dl)dl.innerHTML=(r.doc.users||[]).map(function(u){
@@ -951,7 +962,7 @@ function loadVpsOrders(){
         (o.service_url?"<div><a href='"+esc(o.service_url)+"' target='_blank' rel='noopener'>instance</a></div>":"")+"</td>"+
         "<td style='white-space:nowrap'>"+actions+"</td></tr>";
     });
-    $("vpsBody").innerHTML=body||emptyRow(6,"No dedicated VPS orders yet","Assign one above, or orders appear here when customers buy.");
+    $("vpsBody").innerHTML=body||emptyRow(6,"No dedicated VPS orders yet","Assign one with the form below, or orders appear here when customers buy.");
     applyTableFilter("vpsBody","vpsSearch","vpsFilter","vpsEmpty");
   });
 }
@@ -1104,6 +1115,11 @@ def render_admin(status: dict) -> str:
                    if ts.get("address") else " · Tailscale relay ON (bootstrapping)")
     else:
         ts_note = ""
+    plan_options = "".join(
+        f'<option value="{_esc(k)}"{" selected" if k == "premium" else ""}>'
+        f"{_esc(v['label'])} — {v['servers']} server(s) · {v['quota_mb']} MB</option>"
+        for k, v in gwpanel.PLANS.items())
+    plan_options += ('<option value="owner">Owner — unlimited + full control</option>')
     relay_note = _esc(ts_note)
     try:
         initial = json.dumps(status).replace("</", "<\\/")
@@ -1118,7 +1134,6 @@ def render_admin(status: dict) -> str:
       <div class="sub">{_esc(ident['brand'] + ' manager' if ident['is_child'] else 'SSH Gateway Manager')} · {_esc(gw.get('web_host', ''))} · owner control for users, plans, dedicated VPS and diagnostics</div>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <span class="pill" data-online-pill role="status"><span class="dot"></span>Checking…</span>
       <span class="pill ok" id="pill"><span class="dot"></span>…</span>
       <a class="btn" href="/panel">Panel</a><a class="btn" href="/">Home</a>
       <button class="btn pr" id="adminRefresh" onclick="adminRefresh(this)">Refresh</button>
@@ -1130,7 +1145,7 @@ def render_admin(status: dict) -> str:
       <div class="brand">{gwui.brand_html()}</div>
       <nav class="nav" aria-label="Admin sections">
         <a href="#view-overview" data-view="overview" class="on">▣ Overview</a>
-        <a href="#adminPanelUsers" data-view="users" data-target="adminPanelUsers">⛁ Users</a>
+        <a href="#adminPanelUsers" data-view="users" data-target="adminPanelUsers">⛁ Panel users</a>
         <a href="#adminVpsOrders" data-view="users" data-target="adminVpsOrders">▦ Dedicated VPS orders</a>
         <a href="#adminSshUsers" data-view="users" data-target="adminSshUsers">⌁ SSH users</a>
         <a href="#adminSignups" data-view="users" data-target="adminSignups">✉ Signup requests</a>
@@ -1184,66 +1199,6 @@ def render_admin(status: dict) -> str:
       </section>
 
       <section id="view-users" class="view">
-        <div class="card2">
-          <h2 id="fTitle">Add user</h2>
-          <form class="frm" id="fForm" novalidate>
-            <input type="hidden" id="fEdit">
-            <div><label class="lbl" for="fName" style="margin-top:0">Username</label><input id="fName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" title="lowercase letters/digits/_/-" required></div>
-            <div><span class="lbl" style="margin-top:0">SSH public keys (one per line)</span><textarea id="fKeys" class="inp" placeholder="ssh-ed25519 AAAA... user@host"></textarea></div>
-            <div><span class="lbl" style="margin-top:0">SSH password (min 12 chars; key and/or password required)</span>
-            <input id="fPw" class="inp" type="password" autocomplete="new-password" placeholder="set / change SSH password">
-            <div class="sub" id="fPwNote" style="margin-top:6px"></div>
-            <label class="sub"><input type="checkbox" id="fGenPw"> Generate password (shown once)</label>
-            <label class="sub" style="margin-left:14px"><input type="checkbox" id="fDisablePw"> Disable password login (key only)</label></div>
-            <div style="max-width:180px"><span class="lbl" style="margin-top:0">Quota (MB)</span><input id="fQuota" class="inp" type="number" min="1" max="4096" placeholder="default"></div>
-            <div style="display:flex;gap:10px">
-              <button type="submit" class="btn pr" id="fSubmit">Create user</button>
-              <button type="button" class="btn" id="fCancel">Reset</button>
-            </div>
-            <div id="fOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
-          </form>
-        </div>
-        <div class="card2" id="adminSshUsers">
-          <h2>SSH users</h2>
-          <div class="toolbar"><input id="uSearch" class="inp search" type="search" placeholder="Search SSH users…" aria-label="Search SSH users" oninput="applyTableFilter('uBody','uSearch',null,'uEmpty')"></div>
-          <div id="uNote"></div>
-          <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Auth</th><th>Status</th><th>Actions</th></tr></thead>
-          <tbody id="uBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
-          <div class="empty-state" id="uEmpty" style="display:none;margin-top:10px"></div>
-          <div class="sub" style="margin-top:10px">Delete keeps the user's data folder. Users from the GATEWAY_USERS env are managed in the Render dashboard, not here.</div>
-        </div>
-        <div class="card2" id="adminSignups">
-          <h2>Pending signup requests</h2>
-          <div class="toolbar"><input id="sSearch" class="inp search" type="search" placeholder="Search signup requests…" aria-label="Search signup requests" oninput="applyTableFilter('sBody','sSearch',null,'sEmpty')"></div>
-          <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Keys</th><th>Requested</th><th>Actions</th></tr></thead>
-          <tbody id="sBody"><tr><td colspan="5" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
-          <div class="empty-state" id="sEmpty" style="display:none;margin-top:10px"></div>
-          <div class="sub" style="margin-top:10px">Public “Get an account” requests land here. Approve creates the isolated account with the requested key/quota; reject discards the request.</div>
-        </div>
-        <div class="card2">
-          <h2>Create panel user (owner)</h2>
-          <div class="sub" style="margin-bottom:10px">You create the account and assign the plan — no need for the customer to register. They log in at <span class="mono">/login</span> and can enable 2FA themselves. Creating another <b>owner</b> (unlimited + full admin control) needs your owner login (admin token cannot), the confirm tick, and — if <span class="mono">PANEL_OWNER_USERNAMES</span> is set — their name listed there.</div>
-          <div class="frm">
-            <div><label class="lbl" for="cuName" style="margin-top:0">Username</label><input id="cuName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="customer1"></div>
-            <div><span class="lbl" style="margin-top:0">Panel password (min 8; or generate)</span>
-            <input id="cuPw" class="inp" type="password" autocomplete="new-password" placeholder="set password">
-            <label class="sub"><input type="checkbox" id="cuGenPw" checked> Generate password (shown once, copy/download)</label></div>
-            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
-              <div><span class="lbl" style="margin-top:0">Assign plan</span>
-              <select id="cuPlan" class="inp" style="width:auto">
-                <option value="free">Free — 1 server · 128 MB</option>
-                <option value="starter">Starter — 3 servers · 512 MB</option>
-                <option value="premium" selected>Premium — 5 servers · 1024 MB</option>
-                <option value="plus">Plus — 10 servers · 2048 MB</option>
-                <option value="owner">Owner — unlimited + full control</option>
-              </select></div>
-              <div><span class="lbl" style="margin-top:0">Days</span><input id="cuDays" class="inp" type="number" min="1" max="3650" value="30" style="width:90px"></div>
-              <label class="sub"><input type="checkbox" id="cuConfirmOwner"> Confirm owner creation</label>
-            </div>
-            <div><button type="button" class="btn pr" onclick="createPanelUser(this)">Create user + assign plan</button></div>
-            <div id="cuOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
-          </div>
-        </div>
         <div class="card2" id="adminPanelUsers">
           <h2>Panel users (VPS + bot hosting)</h2>
           <div class="toolbar">
@@ -1258,6 +1213,43 @@ def render_admin(status: dict) -> str:
           <tbody id="pBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
           <div class="empty-state" id="pEmpty" style="display:none;margin-top:10px"></div>
           <div class="sub" style="margin-top:10px">Owner (first registered user, or PANEL_OWNER_USERNAMES) has the unlimited Owner plan, full admin control from their panel login, and cannot be suspended, plan-set or deleted. Set plan activates a paid plan for the chosen days (manual payment). Suspend blocks login, stops bot servers and revokes sessions. Reset 2FA clears a locked-out user's authenticator + recovery codes and revokes sessions. Delete user stops/deletes their bot servers and workspaces, removes their SSH account (home data kept) and revokes sessions.</div>
+        </div>
+        <div class="card2">
+          <h2>Create panel user (owner)</h2>
+          <div class="sub" style="margin-bottom:10px">You create the account and assign the plan — no need for the customer to register. They log in at <span class="mono">/login</span> and can enable 2FA themselves. Creating another <b>owner</b> (unlimited + full admin control) needs your owner login (admin token cannot), the confirm tick, and — if <span class="mono">PANEL_OWNER_USERNAMES</span> is set — their name listed there.</div>
+          <div class="frm">
+            <div><label class="lbl" for="cuName" style="margin-top:0">Username</label><input id="cuName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" placeholder="customer1"></div>
+            <div><span class="lbl" style="margin-top:0">Panel password (min 8; or generate)</span>
+            <input id="cuPw" class="inp" type="password" autocomplete="new-password" placeholder="set password">
+            <label class="sub"><input type="checkbox" id="cuGenPw" checked> Generate password (shown once, copy/download)</label></div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+              <div><span class="lbl" style="margin-top:0">Assign plan</span>
+              <select id="cuPlan" class="inp" style="width:auto">{plan_options}</select></div>
+              <div><span class="lbl" style="margin-top:0">Days</span><input id="cuDays" class="inp" type="number" min="1" max="3650" value="30" style="width:90px"></div>
+              <label class="sub"><input type="checkbox" id="cuConfirmOwner"> Confirm owner creation</label>
+            </div>
+            <div><button type="button" class="btn pr" onclick="createPanelUser(this)">Create user + assign plan</button></div>
+            <div id="cuOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
+          </div>
+        </div>
+        <div class="card2" id="adminVpsOrders">
+          <h2>Dedicated VPS orders (Render instances)</h2>
+          <div class="sub" id="vpsWarn" style="margin-bottom:10px"><span class="spinner"></span> loading orders…</div>
+          <div class="toolbar">
+            <input id="vpsSearch" class="inp search" type="search" placeholder="Search orders by customer, SSH user or specs…" aria-label="Search dedicated VPS orders" oninput="applyTableFilter('vpsBody','vpsSearch','vpsFilter','vpsEmpty')">
+            <select id="vpsFilter" class="inp" aria-label="Filter orders by status" onchange="applyTableFilter('vpsBody','vpsSearch','vpsFilter','vpsEmpty')">
+              <option value="">All statuses</option><option value="live">Live</option>
+              <option value="pending_payment">Pending payment</option>
+              <option value="awaiting_setup">Awaiting setup</option>
+              <option value="provisioning">Provisioning</option>
+              <option value="suspended">Suspended</option>
+              <option value="failed">Failed</option><option value="deleted">Deleted</option>
+            </select>
+          </div>
+          <table class="t"><thead><tr><th>Customer</th><th>Specs</th><th>Price / cost</th><th>Status</th><th>Termius</th><th>Actions</th></tr></thead>
+          <tbody id="vpsBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
+          <div class="empty-state" id="vpsEmpty" style="display:none;margin-top:10px"></div>
+          <div class="sub" style="margin-top:10px">Each order is a separate paid Render service on your account. Approve/provision creates it (when auto-provision is off or setup was missing); suspend/resume/delete act on the Render service. Delete destroys the instance + disk.</div>
         </div>
         <div class="card2">
           <h2>Assign dedicated VPS to a user (owner)</h2>
@@ -1286,32 +1278,49 @@ def render_admin(status: dict) -> str:
             <div id="avOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
           </div>
         </div>
-        <div class="card2" id="adminVpsOrders">
-          <h2>Dedicated VPS orders (Render instances)</h2>
-          <div class="sub" id="vpsWarn" style="margin-bottom:10px"><span class="spinner"></span> loading orders…</div>
-          <div class="toolbar">
-            <input id="vpsSearch" class="inp search" type="search" placeholder="Search orders by customer, SSH user or specs…" aria-label="Search dedicated VPS orders" oninput="applyTableFilter('vpsBody','vpsSearch','vpsFilter','vpsEmpty')">
-            <select id="vpsFilter" class="inp" aria-label="Filter orders by status" onchange="applyTableFilter('vpsBody','vpsSearch','vpsFilter','vpsEmpty')">
-              <option value="">All statuses</option><option value="live">Live</option>
-              <option value="pending_payment">Pending payment</option>
-              <option value="awaiting_setup">Awaiting setup</option>
-              <option value="provisioning">Provisioning</option>
-              <option value="suspended">Suspended</option>
-              <option value="failed">Failed</option><option value="deleted">Deleted</option>
-            </select>
-          </div>
-          <table class="t"><thead><tr><th>Customer</th><th>Specs</th><th>Price / cost</th><th>Status</th><th>Termius</th><th>Actions</th></tr></thead>
-          <tbody id="vpsBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
-          <div class="empty-state" id="vpsEmpty" style="display:none;margin-top:10px"></div>
-          <div class="sub" style="margin-top:10px">Each order is a separate paid Render service on your account. Approve/provision creates it (when auto-provision is off or setup was missing); suspend/resume/delete act on the Render service. Delete destroys the instance + disk.</div>
-        </div>
         <div class="card2">
           <h2>Panel servers</h2>
           <table class="t"><thead><tr><th>Server</th><th>Type</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="psBody"><tr><td colspan="4" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
         </div>
-      </section>
 
+        <div class="card2" id="adminSshUsers">
+          <h2>SSH users</h2>
+          <div class="toolbar"><input id="uSearch" class="inp search" type="search" placeholder="Search SSH users…" aria-label="Search SSH users" oninput="applyTableFilter('uBody','uSearch',null,'uEmpty')"></div>
+          <div id="uNote"></div>
+          <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Auth</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="uBody"><tr><td colspan="6" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
+          <div class="empty-state" id="uEmpty" style="display:none;margin-top:10px"></div>
+          <div class="sub" style="margin-top:10px">Delete keeps the user's data folder. Users from the GATEWAY_USERS env are managed in the Render dashboard, not here.</div>
+        </div>
+        <div class="card2">
+          <h2 id="fTitle">Add user</h2>
+          <form class="frm" id="fForm" novalidate>
+            <input type="hidden" id="fEdit">
+            <div><label class="lbl" for="fName" style="margin-top:0">Username</label><input id="fName" class="inp" pattern="[a-z_][a-z0-9_-]{0,31}" title="lowercase letters/digits/_/-" required></div>
+            <div><span class="lbl" style="margin-top:0">SSH public keys (one per line)</span><textarea id="fKeys" class="inp" placeholder="ssh-ed25519 AAAA... user@host"></textarea></div>
+            <div><span class="lbl" style="margin-top:0">SSH password (min 12 chars; key and/or password required)</span>
+            <input id="fPw" class="inp" type="password" autocomplete="new-password" placeholder="set / change SSH password">
+            <div class="sub" id="fPwNote" style="margin-top:6px"></div>
+            <label class="sub"><input type="checkbox" id="fGenPw"> Generate password (shown once)</label>
+            <label class="sub" style="margin-left:14px"><input type="checkbox" id="fDisablePw"> Disable password login (key only)</label></div>
+            <div style="max-width:180px"><span class="lbl" style="margin-top:0">Quota (MB)</span><input id="fQuota" class="inp" type="number" min="1" max="4096" placeholder="default"></div>
+            <div style="display:flex;gap:10px">
+              <button type="submit" class="btn pr" id="fSubmit">Create user</button>
+              <button type="button" class="btn" id="fCancel">Reset</button>
+            </div>
+            <div id="fOut" class="sub" style="display:none;border:1px solid var(--line);border-radius:11px;padding:12px"></div>
+          </form>
+        </div>
+        <div class="card2" id="adminSignups">
+          <h2>Pending signup requests</h2>
+          <div class="toolbar"><input id="sSearch" class="inp search" type="search" placeholder="Search signup requests…" aria-label="Search signup requests" oninput="applyTableFilter('sBody','sSearch',null,'sEmpty')"></div>
+          <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Keys</th><th>Requested</th><th>Actions</th></tr></thead>
+          <tbody id="sBody"><tr><td colspan="5" class="sub"><span class="spinner"></span> Loading…</td></tr></tbody></table>
+          <div class="empty-state" id="sEmpty" style="display:none;margin-top:10px"></div>
+          <div class="sub" style="margin-top:10px">Public “Get an account” requests land here. Approve creates the isolated account with the requested key/quota; reject discards the request.</div>
+        </div>
+      </section>
       <section id="view-processes" class="view">
         <div class="card2">
           <h2>Processes</h2>

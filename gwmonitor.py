@@ -131,6 +131,8 @@ def list_processes(limit: int = 60) -> list[dict]:
     ``limit`` is clamped to 0..500 (invalid -> 60). Processes that exit
     mid-scan are skipped; a first/stale sample reports cpu_percent 0
     rather than inventing a rate."""
+    if isinstance(limit, bool):
+        limit = 60
     try:
         limit = int(limit)
     except (TypeError, ValueError):

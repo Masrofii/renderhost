@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import html
 import io
+import math
 import os
 import pwd
 import re
@@ -97,6 +98,16 @@ def registration_enabled() -> bool:
 
 def _esc(v) -> str:
     return html.escape("" if v is None else str(v), quote=True)
+
+
+def _flag(payload: dict, key: str, default: bool = False) -> bool:
+    """Strict boolean flag: only True / 1 / "true"-like strings count.
+    A form-encoded "false" must never enable generate/disable/comp."""
+    value = payload.get(key, default)
+    if value is True or (type(value) is int and value == 1):
+        return True
+    return isinstance(value, str) and value.strip().lower() in (
+        "true", "1", "yes", "on")
 
 
 def hash_password(password: str, salt: bytes | None = None) -> str:
@@ -230,8 +241,13 @@ def effective_plan(user: dict, now: float | None = None) -> str:
     if plan not in PLANS or plan == "free":
         return "free"
     expires = user.get("plan_expires")
-    if expires and float(expires) < (now or time.time()):
-        return "free"
+    if expires:
+        try:
+            expiry = float(expires)
+        except (TypeError, ValueError):
+            return "free"  # corrupt expiry must not crash or grant forever
+        if not math.isfinite(expiry) or expiry < (now or time.time()):
+            return "free"
     return plan
 
 
@@ -276,10 +292,13 @@ class Panel:
         raw = C.read_json(panel_path(), {})
         if not isinstance(raw, dict):
             raw = {}
-        return {"users": raw.get("users") or {}, "servers": raw.get("servers") or {},
-                "sessions": raw.get("sessions") or {},
-                "pending_2fa": raw.get("pending_2fa") or {},
-                "vps_orders": raw.get("vps_orders") or {}}
+        def _map(key):
+            value = raw.get(key)
+            return value if isinstance(value, dict) else {}
+        return {"users": _map("users"), "servers": _map("servers"),
+                "sessions": _map("sessions"),
+                "pending_2fa": _map("pending_2fa"),
+                "vps_orders": _map("vps_orders")}
 
     def _save(self, data: dict) -> None:
         os.makedirs(C.config_dir(), exist_ok=True)
@@ -294,6 +313,14 @@ class Panel:
 
     def _note_attempt(self, key: str) -> None:
         self.auth_attempts.setdefault(key, []).append(time.time())
+        if len(self.auth_attempts) > 512:
+            # Rotating usernames/IPs must not grow this dict forever:
+            # drop keys whose attempts have all aged out of the window.
+            cutoff = time.time() - 300
+            self.auth_attempts = {
+                k: [t for t in v if t > cutoff]
+                for k, v in self.auth_attempts.items()
+                if any(t > cutoff for t in v)}
 
     def register(self, payload: dict, ip: str = "") -> tuple[int, dict, str | None]:
         if not registration_enabled():
@@ -301,12 +328,15 @@ class Panel:
                          "error": "registration is disabled on this panel"}, None
         name = str(payload.get("username") or payload.get("name") or "").strip().lower()
         password = str(payload.get("password") or "")
+        if self._rate_limited(f"reg:{ip}"):
+            return 429, {"ok": False, "error": "too many attempts, try again later"}, None
+        # Count failures too, not just successes, or username probing /
+        # duplicate spam from one IP is unlimited.
+        self._note_attempt(f"reg:{ip}")
         if not C.valid_username(name):
             return 400, {"ok": False, "error": "invalid username (lowercase a-z0-9_- , no reserved names)"}, None
         if len(password) < 8 or len(password) > 128:
             return 400, {"ok": False, "error": "password must be 8-128 characters"}, None
-        if self._rate_limited(f"reg:{ip}"):
-            return 429, {"ok": False, "error": "too many attempts, try again later"}, None
         with self.lock:
             data = self._load()
             if name in data["users"]:
@@ -325,7 +355,6 @@ class Panel:
                                    "created_at": C.iso_time()}
             token = self._new_session_locked(data, name)
             self._save(data)
-        self._note_attempt(f"reg:{ip}")
         self.logger(f"PANEL register user={name} role={role}")
         return 201, {"ok": True, "user": name, "role": role,
                      "is_owner": role == "owner"}, token
@@ -390,6 +419,7 @@ class Panel:
             secret = totp_secret()
             tf = dict(tf)
             tf["pending_secret"] = secret
+            tf["pending_attempts"] = 0
             user["twofa"] = tf
             self._save(data)
         uri = otpauth_uri(name, secret)
@@ -411,6 +441,19 @@ class Panel:
                 return 400, {"ok": False, "error": "start 2FA setup first"}
             counter = verify_totp(pending, code)
             if counter is None:
+                # Cap guesses against the pending secret, then force a
+                # fresh setup (new secret) instead of unlimited tries.
+                attempts = int(tf.get("pending_attempts") or 0) + 1
+                if attempts >= TWOFA_MAX_ATTEMPTS:
+                    tf.pop("pending_secret", None)
+                    tf.pop("pending_attempts", None)
+                    user["twofa"] = tf
+                    self._save(data)
+                    return 429, {"ok": False, "error":
+                                 "too many wrong codes, start 2FA setup again"}
+                tf["pending_attempts"] = attempts
+                user["twofa"] = tf
+                self._save(data)
                 return 401, {"ok": False, "error": "wrong authenticator code"}
             plain, hashed = _new_recovery_codes()
             user["twofa"] = {"enabled": True, "secret": pending,
@@ -422,6 +465,8 @@ class Panel:
                      "recovery_codes": plain}
 
     def twofa_disable(self, name: str, payload: dict) -> tuple[int, dict]:
+        if self._rate_limited(f"2fa-disable:{name}"):
+            return 429, {"ok": False, "error": "too many attempts, try again later"}
         with self.lock:
             data = self._load()
             user = data["users"].get(name)
@@ -431,9 +476,11 @@ class Panel:
                 return 400, {"ok": False, "error": "2FA is not enabled"}
             if not verify_password(str(payload.get("password") or ""),
                                    user.get("pw", "")):
+                self._note_attempt(f"2fa-disable:{name}")
                 return 401, {"ok": False, "error": "wrong password"}
             if not self._verify_second_factor_locked(
                     user, str(payload.get("code") or "")):
+                self._note_attempt(f"2fa-disable:{name}")
                 return 401, {"ok": False, "error": "wrong authenticator or recovery code"}
             self._clear_twofa_locked(data, name)
             # Invalidate every session: log in again with password only.
@@ -625,10 +672,13 @@ class Panel:
         return snap
 
     def kill_process(self, name: str, payload: dict) -> tuple[int, dict]:
-        try:
-            pid = int(payload.get("pid"))
-        except (TypeError, ValueError):
+        raw_pid = payload.get("pid")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, (int, str)) \
+                or (isinstance(raw_pid, str)
+                    and not re.fullmatch(r"-?\d+", raw_pid.strip())):
+            # Reject floats: int(123.9) would silently target pid 123.
             return 400, {"ok": False, "error": "pid required"}
+        pid = int(raw_pid)
         with self.lock:
             data = self._load()
             owner = self.is_owner(name, data)
@@ -701,12 +751,16 @@ class Panel:
                 server["desired"] = "running"
             else:
                 ws = self.workspace(server)
-                os.makedirs(ws, exist_ok=True)
-                for fname, content in TEMPLATES[template]["files"].items():
-                    fpath = os.path.join(ws, fname)
-                    if not os.path.exists(fpath):
-                        with open(fpath, "w", encoding="utf-8") as fh:
-                            fh.write(content)
+                try:
+                    os.makedirs(ws, exist_ok=True)
+                    for fname, content in TEMPLATES[template]["files"].items():
+                        fpath = os.path.join(ws, fname)
+                        if not os.path.exists(fpath):
+                            with open(fpath, "w", encoding="utf-8") as fh:
+                                fh.write(content)
+                except OSError as exc:
+                    return 500, {"ok": False,
+                                 "error": f"could not create workspace: {exc}"}
             data["servers"][server["id"]] = server
             self._save(data)
         self.logger(f"PANEL create server user={name} type={stype} name={sname}")
@@ -729,8 +783,8 @@ class Panel:
         if has_key_input and (not keys or len(keys) > 3):
             return 400, {"ok": False, "error": "a valid SSH public key is required (max 3)"}
         password = payload.get("password")
-        generate = bool(payload.get("generate_password"))
-        disable_pw = bool(payload.get("disable_password"))
+        generate = _flag(payload, "generate_password")
+        disable_pw = _flag(payload, "disable_password")
         if password is not None and not isinstance(password, str):
             return 400, {"ok": False, "error": "password must be a string"}
         if password:
@@ -807,8 +861,9 @@ class Panel:
             server = self._owned_server(data, name, server_id)
             if not server or server.get("type") != "ssh-vps":
                 return 404, {"ok": False, "error": "server not found"}
-            if not (payload.get("password") or payload.get("generate_password")
-                    or payload.get("disable_password")):
+            if not (payload.get("password")
+                    or _flag(payload, "generate_password")
+                    or _flag(payload, "disable_password")):
                 return 400, {"ok": False, "error":
                              "provide password, generate_password or disable_password"}
             plan = self.limits_for(name, data["users"][name])
@@ -910,8 +965,11 @@ class Panel:
         env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                "HOME": ws, "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1"}
         env.update({k: str(v) for k, v in (server.get("env") or {}).items()})
-        os.makedirs(os.path.dirname(self._log_path(server)), exist_ok=True)
-        handle = open(self._log_path(server), "ab", buffering=0)
+        try:
+            os.makedirs(os.path.dirname(self._log_path(server)), exist_ok=True)
+            handle = open(self._log_path(server), "ab", buffering=0)
+        except OSError as exc:
+            return 500, {"ok": False, "error": f"could not open log: {exc}"}
         try:
             proc = subprocess.Popen(argv, cwd=ws, env=env, stdout=handle,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -967,6 +1025,12 @@ class Panel:
             server = data["servers"].get(str(server_id or ""))
             if not server or (not admin and server.get("owner") != name):
                 return 404, {"ok": False, "error": "server not found"}
+            if action not in ("start", "stop", "restart"):
+                # Never fall through to start on an unknown action.
+                return 400, {"ok": False, "error": "unknown power action"}
+            if server.get("type") != "bot":
+                return 400, {"ok": False,
+                             "error": "only bot servers can be started/stopped"}
             owner = server["owner"]
             user = data["users"].get(owner, {})
             if action in ("start", "restart"):
@@ -1001,23 +1065,29 @@ class Panel:
             server = self._owned_server(data, name, server_id)
             if not server or server.get("type") != "bot":
                 return 404, {"ok": False, "error": "server not found"}
+            # Validate everything before mutating, so a bad env entry
+            # cannot leave a half-applied command change behind.
+            new_command = None
             if "command" in payload:
                 command = str(payload.get("command") or "").strip()
-                if not command or len(command) > 500 or "\n" in command:
+                if not command or len(command) > 500 or any(
+                        ord(c) < 32 or ord(c) == 127 for c in command):
                     return 400, {"ok": False, "error": "invalid startup command"}
                 try:
                     if not shlex.split(command):
                         raise ValueError
                 except ValueError:
                     return 400, {"ok": False, "error": "invalid startup command"}
-                server["command"] = command
+                new_command = command
+            new_env = None
             if "env" in payload:
                 env_in = payload.get("env")
                 if not isinstance(env_in, dict) or len(env_in) > 50:
                     return 400, {"ok": False, "error": "env must be an object (max 50 vars)"}
                 env = dict(server.get("env") or {})
                 for k, v in env_in.items():
-                    if not ENV_KEY_RE.match(str(k)):
+                    # fullmatch: "$" in match() would let "ABC\n" through.
+                    if not ENV_KEY_RE.fullmatch(str(k)):
                         return 400, {"ok": False, "error": f"invalid env var name: {k}"}
                     if v is None or str(v) == "":
                         env.pop(str(k), None)
@@ -1025,7 +1095,14 @@ class Panel:
                         return 400, {"ok": False, "error": f"env var {k} too long"}
                     else:
                         env[str(k)] = str(v)
-                server["env"] = env
+                if len(env) > 50:
+                    return 400, {"ok": False,
+                                 "error": "env must be an object (max 50 vars total)"}
+                new_env = env
+            if new_command is not None:
+                server["command"] = new_command
+            if new_env is not None:
+                server["env"] = new_env
             self._save(data)
             return 200, {"ok": True, "server": self.public_server(server)}
 
@@ -1038,11 +1115,14 @@ class Panel:
             path = self._log_path(server)
             text = ""
             if os.path.isfile(path):
-                with open(path, "rb") as fh:
-                    fh.seek(0, os.SEEK_END)
-                    size = fh.tell()
-                    fh.seek(max(0, size - 65536))
-                    text = fh.read().decode("utf-8", errors="replace")
+                try:
+                    with open(path, "rb") as fh:
+                        fh.seek(0, os.SEEK_END)
+                        size = fh.tell()
+                        fh.seek(max(0, size - 65536))
+                        text = fh.read().decode("utf-8", errors="replace")
+                except OSError:
+                    text = ""
             tail = text.splitlines()[-max(1, min(int(lines or 200), 1000)):]
             return 200, {"ok": True, "lines": tail,
                          "status": self.public_server(server)["status"]}
@@ -1129,7 +1209,11 @@ class Panel:
             if target is None or not os.path.isdir(target):
                 return 404, {"ok": False, "error": "folder not found"}
             entries = []
-            for entry in sorted(os.scandir(target), key=lambda e: e.name)[:500]:
+            try:
+                scanned = sorted(os.scandir(target), key=lambda e: e.name)
+            except OSError:
+                return 404, {"ok": False, "error": "folder not found"}
+            for entry in scanned[:500]:
                 try:
                     st = entry.stat(follow_symlinks=False)
                     entries.append({"name": entry.name,
@@ -1149,10 +1233,13 @@ class Panel:
             target = self._safe_path(server, rel)
             if target is None or not os.path.isfile(target):
                 return 404, {"ok": False, "error": "file not found"}
-            if os.path.getsize(target) > MAX_FILE_BYTES:
-                return 413, {"ok": False, "error": "file too large to edit (max 1 MB)"}
-            with open(target, "rb") as fh:
-                raw = fh.read()
+            try:
+                if os.path.getsize(target) > MAX_FILE_BYTES:
+                    return 413, {"ok": False, "error": "file too large to edit (max 1 MB)"}
+                with open(target, "rb") as fh:
+                    raw = fh.read()
+            except OSError:
+                return 404, {"ok": False, "error": "file not found"}
             try:
                 content = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -1179,13 +1266,19 @@ class Panel:
             target = self._safe_path(server, rel)
             if target is None or target == os.path.realpath(self.workspace(server)):
                 return 400, {"ok": False, "error": "invalid path"}
+            if os.path.isdir(target):
+                return 400, {"ok": False, "error": "path is a folder, not a file"}
             plan = self.limits_for(name, data["users"][name])
             existing = os.path.getsize(target) if os.path.isfile(target) else 0
             if self.usage_bytes(name, data) - existing + len(raw) > plan["quota_mb"] * 1024 * 1024:
                 return 409, {"ok": False, "error": "storage quota exceeded"}
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "wb") as fh:
-                fh.write(raw)
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "wb") as fh:
+                    fh.write(raw)
+            except OSError as exc:
+                # e.g. a path component is an existing file
+                return 400, {"ok": False, "error": f"could not write file: {exc}"}
             return 200, {"ok": True, "path": rel, "size": len(raw)}
 
     def files_delete(self, name: str, server_id: str, payload: dict) -> tuple[int, dict]:
@@ -1194,15 +1287,40 @@ class Panel:
             server = self._owned_server(data, name, server_id)
             if not server or server.get("type") != "bot":
                 return 404, {"ok": False, "error": "server not found"}
-            target = self._safe_path(server, str(payload.get("path") or ""))
-            if target is None or target == os.path.realpath(self.workspace(server)):
+            rel = str(payload.get("path") or "")
+            target = self._safe_path(server, rel)
+            if target is None:
+                # A symlink inside the workspace pointing outside resolves
+                # outside and _safe_path rejects it; still allow removing
+                # the link itself (never its target).
+                ws = os.path.realpath(self.workspace(server))
+                lexical = os.path.normpath(
+                    os.path.join(ws, rel.strip().lstrip("/")))
+                parent = os.path.realpath(os.path.dirname(lexical))
+                if os.path.commonpath([ws, lexical]) == ws \
+                        and os.path.commonpath([ws, parent]) == ws \
+                        and os.path.islink(lexical):
+                    try:
+                        os.remove(lexical)
+                    except OSError as exc:
+                        return 400, {"ok": False,
+                                     "error": f"could not delete: {exc}"}
+                    return 200, {"ok": True}
                 return 400, {"ok": False, "error": "invalid path"}
-            if os.path.isdir(target) and not os.path.islink(target):
-                shutil.rmtree(target, ignore_errors=True)
-            elif os.path.lexists(target):
-                os.remove(target)
-            else:
-                return 404, {"ok": False, "error": "file not found"}
+            if target == os.path.realpath(self.workspace(server)):
+                return 400, {"ok": False, "error": "invalid path"}
+            try:
+                if os.path.isdir(target) and not os.path.islink(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                    if os.path.isdir(target):
+                        return 500, {"ok": False,
+                                     "error": "could not delete folder"}
+                elif os.path.lexists(target):
+                    os.remove(target)
+                else:
+                    return 404, {"ok": False, "error": "file not found"}
+            except OSError as exc:
+                return 400, {"ok": False, "error": f"could not delete: {exc}"}
             return 200, {"ok": True}
 
     # ---------------------------------------------------- dedicated VPS
@@ -1276,7 +1394,18 @@ class Panel:
                         f"user={order['user']} error={order['error']}")
             return 502, {"ok": False, "error": order["error"],
                          "order": self.public_vps_order(order)}
-        svc = resp.get("service") if isinstance(resp.get("service"), dict) else resp
+        svc = resp.get("service") if isinstance(resp, dict) \
+            and isinstance(resp.get("service"), dict) else resp
+        if not isinstance(svc, dict) or not svc.get("id"):
+            # No service id = nothing to refresh/approve later; marking
+            # this "provisioning" would stick the order forever and block
+            # the customer from buying again. Fail it so approve can retry.
+            order["status"] = "failed"
+            order["error"] = "Render did not return a service id; retry approve"
+            self.logger(f"VPS provision no service id order={order['id']} "
+                        f"user={order['user']}")
+            return 502, {"ok": False, "error": order["error"],
+                         "order": self.public_vps_order(order)}
         details = svc.get("serviceDetails") or {}
         order["render_service_id"] = svc.get("id")
         order["service_url"] = details.get("url") or svc.get("url")
@@ -1299,8 +1428,15 @@ class Panel:
         catalog = R.catalog()
         if plan not in catalog:
             return 400, {"ok": False, "error": "unknown VPS plan"}
+        raw_disk = payload.get("disk_gb")
+        if raw_disk is None or raw_disk == "":
+            raw_disk = 5
+        if isinstance(raw_disk, bool) or (
+                isinstance(raw_disk, float) and not raw_disk.is_integer()):
+            # int(10.9) would silently sell a 10 GB disk instead.
+            return 400, {"ok": False, "error": "disk_gb must be a whole number"}
         try:
-            disk_gb = int(payload.get("disk_gb") or 5)
+            disk_gb = int(raw_disk)
         except (TypeError, ValueError):
             return 400, {"ok": False, "error": "disk_gb must be a number"}
         if disk_gb not in R.DISK_CHOICES_GB:
@@ -1318,7 +1454,7 @@ class Panel:
         if has_key_input and (not keys or len(keys) > 3):
             return 400, {"ok": False, "error": "a valid SSH public key is required (max 3)"}
         password = payload.get("password")
-        generate = bool(payload.get("generate_password"))
+        generate = _flag(payload, "generate_password")
         if password is not None and not isinstance(password, str):
             return 400, {"ok": False, "error": "password must be a string"}
         if password and generate:
@@ -1343,7 +1479,7 @@ class Panel:
                 if not 0 <= price_usd <= 100000:
                     return 400, {"ok": False, "error": "price_usd out of range"}
                 price_usd = int(price_usd) if price_usd == int(price_usd) else price_usd
-            elif payload.get("comp", True):
+            elif _flag(payload, "comp", True):
                 price_usd = 0
                 note = note or "comp — assigned by owner"
         if not admin_assign and self._rate_limited(f"vps:{name}"):
@@ -1520,6 +1656,18 @@ class Panel:
                     return 400, {"ok": False, "error":
                                  "confirm=true is required to delete a dedicated VPS"}
                 service_id = order.get("render_service_id")
+                if action in ("suspend", "resume") and not service_id:
+                    # Nothing provisioned yet: flipping the status here
+                    # (e.g. pending -> provisioning via resume) strands
+                    # the order where approve can no longer provision it.
+                    return 409, {"ok": False, "error":
+                                 "no Render service yet — approve/provision "
+                                 "it first, or delete the order"}
+                if action in ("suspend", "resume") \
+                        and order.get("status") == "deleted":
+                    return 409, {"ok": False, "error":
+                                 "this VPS was deleted; it cannot be "
+                                 "suspended or resumed"}
                 if service_id:
                     if not R.render_configured():
                         return 503, {"ok": False, "error":
@@ -1575,14 +1723,20 @@ class Panel:
             return None, None
         if payload.get("expires") is not None:
             try:
-                return float(payload["expires"]), None
+                expires = float(payload["expires"])
             except (TypeError, ValueError):
                 return None, "expires must be a unix timestamp"
+            # NaN/inf (JSON accepts both) would store invalid JSON and
+            # make the paid plan never expire; cap at ~10 years out.
+            if not math.isfinite(expires) \
+                    or expires > time.time() + 3650 * 86400:
+                return None, "expires must be a unix timestamp within 10 years"
+            return expires, None
         try:
             days = float(payload.get("days") or 30)
         except (TypeError, ValueError):
             return None, "days must be a number"
-        if days <= 0 or days > 3650:
+        if not math.isfinite(days) or days <= 0 or days > 3650:
             return None, "days must be between 1 and 3650"
         return time.time() + days * 86400, None
 
@@ -1606,10 +1760,10 @@ class Panel:
         if plan != "owner" and plan not in PLANS:
             return 400, {"ok": False, "error": "unknown plan"}
         password = payload.get("password")
-        generate = bool(payload.get("generate_password")) or not password
+        generate = _flag(payload, "generate_password") or not password
         if password is not None and not isinstance(password, str):
             return 400, {"ok": False, "error": "password must be a string"}
-        if password and payload.get("generate_password"):
+        if password and _flag(payload, "generate_password"):
             return 400, {"ok": False,
                          "error": "provide password or generate_password, not both"}
         if password and not 8 <= len(password) <= 128:
@@ -1687,7 +1841,17 @@ class Panel:
 
     def admin_suspend(self, payload: dict) -> tuple[int, dict]:
         name = str(payload.get("username") or payload.get("name") or "").strip().lower()
-        suspended = bool(payload.get("suspended", True))
+        raw_suspended = payload.get("suspended", True)
+        if isinstance(raw_suspended, bool):
+            suspended = raw_suspended
+        elif isinstance(raw_suspended, str) and raw_suspended.strip().lower() in (
+                "true", "1", "yes", "on", "false", "0", "no", "off"):
+            # bool("false") is True: a form-encoded unsuspend must not suspend.
+            suspended = raw_suspended.strip().lower() in ("true", "1", "yes", "on")
+        elif type(raw_suspended) is int and raw_suspended in (0, 1):
+            suspended = bool(raw_suspended)
+        else:
+            return 400, {"ok": False, "error": "suspended must be true or false"}
         with self.lock:
             data = self._load()
             user = data["users"].get(name)
@@ -1738,6 +1902,16 @@ class Panel:
                 return 404, {"ok": False, "error": "user not found"}
             if is_owner_name(name, user):
                 return 409, {"ok": False, "error": "owner cannot be deleted"}
+            live_orders = [o for o in data["vps_orders"].values()
+                           if o.get("user") == name
+                           and o.get("status") != "deleted"]
+            if live_orders:
+                # Deleting the user would orphan a (possibly paid, still
+                # billing) Render service, and a later re-register of the
+                # same name would inherit the order + Termius endpoint.
+                return 409, {"ok": False, "error":
+                             "user has a dedicated VPS order — delete that "
+                             "VPS service first, then delete the user"}
             servers = self._user_servers(data, name)
             has_ssh = any(s.get("type") == "ssh-vps" for s in servers) \
                 or name in C.read_users_file()
@@ -1836,7 +2010,10 @@ def _page(title: str, body: str) -> str:
             + "</div></body></html>")
 
 
-def render_landing_section() -> str:
+def render_landing_hero() -> str:
+    """Landing hero only (what it is + primary CTA). gwweb orders the
+    full page: hero, live status/connect, plans, dedicated, how it
+    works, features, signup request, FAQ, footer."""
     ident = C.instance_identity()
     if ident["is_child"]:
         alloc = C.allocated_specs()
@@ -1860,6 +2037,29 @@ def render_landing_section() -> str:
   </div>
 </section>
 """
+    reg = registration_enabled()
+    cta = ('<a class="btn pr" href="/register">Create free account</a>' if reg
+           else '<span class="tag bad">Registration disabled</span>')
+    return f"""
+<section class="card hero" id="home" style="margin-bottom:16px">
+  <h1>COMMANDOR <span>VPS STUDIO</span></h1><div class="sub" style="font-size:16px;color:var(--txt)">Your SSH VPS + bot servers, one clean studio: Terminal · File Explorer · Hosting · Monitor.</div>
+  <div class="sub">Create an account, choose a plan, launch an isolated SSH VPS or a 24/7 bot
+  server (Discord / Telegram / Python / Node / Bash / static), then control it from the panel:
+  start, stop, live console, file manager and env vars. Or buy a <b>dedicated VPS</b>:
+  your own instance with chosen CPU/RAM/disk specs. Honest plans — no fake terabytes.</div>
+  <div class="row" style="justify-content:flex-start;margin-top:14px">
+    {cta}
+    <a class="btn" href="/#plans">See plans</a>
+    <a class="btn" href="/#connect">How to connect</a>
+  </div>
+</section>
+"""
+
+
+def render_landing_plans() -> str:
+    """Shared plans, single source: PLANS. Empty on a child instance."""
+    if C.instance_identity()["is_child"]:
+        return ""
     cards = []
     for key, plan in PLANS.items():
         price = "Free" if plan["price_usd"] == 0 else f"${plan['price_usd']}<span class='sub'>/30 days</span>"
@@ -1872,45 +2072,155 @@ def render_landing_section() -> str:
     pay_html = (f"<div class='sub' style='margin-top:12px'>Paid plans: {_esc(pay)} "
                 "— activated manually by the admin after payment.</div>") if pay else \
         "<div class='sub' style='margin-top:12px'>Paid plans are activated manually by the admin after payment.</div>"
-    templates = " · ".join(_esc(t["label"]) for t in TEMPLATES.values())
-    reg = registration_enabled()
-    cta = ('<a class="btn pr" href="/register">Create free account</a>' if reg
-           else '<span class="tag bad">Registration disabled</span>')
+    return f"""
+<section class="landing-section" id="plans"><h2>Plans (shared)</h2>
+<div class="sub">Shared hosting on this gateway — SSH VPS + bot servers in one panel.
+Start free, upgrade when you need more servers or storage.</div>
+<div class="grid">{''.join(cards)}</div>{pay_html}</section>
+"""
+
+
+def render_landing_dedicated() -> str:
+    """Dedicated VPS catalog, single source: gwrender.public_catalog().
+    Empty on a child instance (it already is a dedicated VPS)."""
+    if C.instance_identity()["is_child"]:
+        return ""
+    disks = R.DISK_CHOICES_GB
+    disk_txt = f"{min(disks)}-{max(disks)} GB"
     vps_cards = []
     for key, spec in R.public_catalog().items():
         vps_cards.append(
             f"<div class='card' style='margin-top:0'><h2>{_esc(spec['label'])} VPS</h2>"
             f"<div class='price' style='font-size:28px;font-weight:800'>${spec['price_usd']}"
             f"<span class='sub'>/30 days</span></div><div class='sub'>{_esc(spec['cpu'])} · "
-            f"{spec['ram_mb']} MB RAM<br>Disk 5-500 GB · your own dedicated instance<br>"
+            f"{spec['ram_mb']} MB RAM<br>Disk {disk_txt} · your own dedicated instance<br>"
             f"SSH password or key · Termius endpoint</div>"
             f"<div style='margin-top:12px'><a class='btn pr' href='/panel'>Buy {_esc(spec['label'])}</a></div></div>")
     return f"""
-<section class="card hero" id="home" style="margin-bottom:16px">
-  <h1>COMMANDOR <span>VPS STUDIO</span></h1><div class="sub" style="font-size:16px;color:var(--txt)">Your SSH VPS + bot servers, one clean studio: Terminal · File Explorer · Hosting · Monitor.</div>
-  <div class="sub">Create an account, choose a plan, launch an isolated SSH VPS or a 24/7 bot
-  server (Discord / Telegram / Python / Node / Bash / static), then control it from the panel:
-  start, stop, live console, file manager and env vars. Or buy a <b>dedicated VPS</b>:
-  your own instance with chosen CPU/RAM/disk specs. Honest plans — no fake terabytes.</div>
-  <div class="row" style="justify-content:flex-start;margin-top:14px">
-    {cta}
-    <a class="btn" href="/login">Login</a>
-    <a class="btn" href="/panel">Open panel</a>
-  </div>
-  <div class="sub" style="margin-top:12px">Templates: {templates}</div>
-</section>
-<section id="dedicated" style="margin-bottom:16px"><h2>Dedicated VPS — choose your specs</h2>
-<div class="grid">{''.join(vps_cards)}</div>
-<div class="sub" style="margin-top:12px">Each buyer gets a brand-new dedicated instance with its
-own disk and SSH login. Payment is manual{(': ' + _esc(pay)) if pay else ''}.</div></section>
-<section id="plans" style="margin-bottom:16px"><h2>Plans (shared)</h2><div class="grid">{''.join(cards)}</div>{pay_html}</section>
+<section class="landing-section" id="dedicated"><h2>Dedicated VPS — choose your specs</h2>
+<div class="sub">Your own instance, not shared: its own disk, panel and SSH login,
+with the CPU/RAM you pick. Prices are per 30 days; payment details are under Plans above.</div>
+<div class="grid">{''.join(vps_cards)}</div></section>
 """
+
+
+def render_landing_how() -> str:
+    if C.instance_identity()["is_child"]:
+        steps = [
+            ("Log in to your panel",
+             "Open <a href='/panel'>your panel</a> with the username and password "
+             "you were given (plus your authenticator code if 2FA is on)."),
+            ("Copy the current SSH endpoint",
+             "In Terminal / Hosting, copy the current Termius host and port. "
+             "The free relay address can change when it reconnects, so always "
+             "copy the current one instead of reusing an old saved host."),
+            ("Connect and control",
+             "Add the host in Termius with your SSH password or key, then use "
+             "the panel for Monitor, File Explorer and Hosting."),
+        ]
+    else:
+        steps = [
+            ("Create your account",
+             "<a href='/register'>Register free</a>, then log in to the panel. "
+             "Paid plans and dedicated VPS are activated manually by the admin after payment."),
+            ("Launch a server",
+             "In Hosting, create an SSH VPS or a bot server from a template, "
+             "or buy a dedicated VPS with your chosen specs."),
+            ("Connect with Termius",
+             "Copy the current host/port from the panel (or <a href='/#connect'>Connect</a> "
+             "below) into Termius — no extra app on your phone or PC. The free relay "
+             "address can change on reconnect, so always copy the current one."),
+        ]
+    cards = "".join(
+        f"<div class='step'><div class='n'>{i}</div><h3>{title}</h3>"
+        f"<div class='sub'>{text}</div></div>"
+        for i, (title, text) in enumerate(steps, 1))
+    return f"""
+<section class="landing-section" id="how"><h2>How it works</h2>
+<div class="steps">{cards}</div></section>
+"""
+
+
+def render_landing_features() -> str:
+    child = C.instance_identity()["is_child"]
+    templates = " · ".join(_esc(t["label"]) for t in TEMPLATES.values())
+    feats = [
+        ("Terminal", "Termius-ready SSH (password or key) plus a live bot console in the panel."),
+        ("File Explorer", "Browse, edit and upload files for your bot servers without leaving the panel."),
+        ("Hosting", "Start, stop and restart servers, set env vars and startup commands, auto-restart on crash."),
+        ("Monitor", "Allocated CPU/RAM/disk, graphs and processes — real numbers for your instance, not the shared host."),
+        ("Security", "Panel login with optional authenticator 2FA and recovery codes; isolated accounts with quotas."),
+    ]
+    if not child:
+        feats.append(("Templates", templates))
+    cards = "".join(
+        f"<div class='card' style='margin-top:0'><h2 class='plain'>{_esc(t)}</h2>"
+        f"<div class='sub'>{text}</div></div>" for t, text in feats)
+    return f"""
+<section class="landing-section" id="features"><h2>Features</h2>
+<div class="grid">{cards}</div></section>
+"""
+
+
+def render_landing_faq() -> str:
+    if C.instance_identity()["is_child"]:
+        items = [
+            ("Is this my own VPS?",
+             "Yes — this address is your dedicated instance with its own panel, "
+             "disk and SSH login. The specs shown are your allocated specs."),
+            ("Why did my Termius host/port change?",
+             "The free public relay address can rotate when it reconnects. "
+             "Your web/panel address stays the same; for SSH always copy the "
+             "current host and port from this page or your panel."),
+            ("Password or key?",
+             "Either: SSH accepts your password or your public key. Panel login "
+             "can also require an authenticator code if you enabled 2FA."),
+        ]
+    else:
+        items = [
+            ("Shared plan or dedicated VPS — what is the difference?",
+             "Shared plans run your SSH VPS / bot servers on this gateway under "
+             "a server + storage quota. A dedicated VPS is a brand-new instance "
+             "of your own with chosen CPU/RAM/disk, its own panel and SSH login."),
+            ("How do I pay?",
+             "Payment is manual: pay the admin using the payment info under "
+             "Plans, and your plan or dedicated VPS is activated after payment. "
+             "Prices are per 30 days."),
+            ("Why can the Termius host/port change?",
+             "The easy Termius endpoint uses a free public relay, so its "
+             "host/port can rotate when it reconnects — always copy the current "
+             "one from Connect above or your panel. The stable SSH address "
+             "works via the cloudflared / tailnet fallbacks listed there."),
+            ("Do I get root or apt?",
+             "No root and no apt/sudo inside. Accounts are isolated with quotas; "
+             "use pip install --user / npm --prefix ~/.local for extra tools. "
+             "Tools like git, python3, node, nano and neofetch are preinstalled."),
+            ("Panel account vs SSH account request?",
+             "Registering creates a panel account for SSH VPS + bot hosting. "
+             "The request form below asks the admin for a key-only SSH account "
+             "on this gateway; it needs admin approval before you can log in."),
+        ]
+    body = "".join(
+        f"<details class='faq'><summary>{_esc(q)}</summary>"
+        f"<div class='sub'>{a}</div></details>" for q, a in items)
+    return f"""
+<section class="landing-section" id="faq"><h2>FAQ</h2>{body}</section>
+"""
+
+
+def render_landing_section() -> str:
+    """All landing marketing sections in logical order (gwweb interleaves
+    live status/connect after the hero and the signup request before FAQ)."""
+    return (render_landing_hero() + render_landing_plans()
+            + render_landing_dedicated() + render_landing_how()
+            + render_landing_features() + render_landing_faq())
 
 
 def render_auth_page(mode: str) -> str:
     is_login = mode == "login"
     if not is_login and not registration_enabled():
-        return _page("Registration disabled · " + gwui.brand(), """
+        return _page("Registration disabled · " + gwui.brand(), f"""
+<style>{PANEL_EXTRA_CSS}</style>
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>Registration disabled</h1>
   <div class="sub">Signups are closed on this panel (dedicated instance).
@@ -1929,6 +2239,7 @@ def render_auth_page(mode: str) -> str:
 <div class="card" style="max-width:440px;margin:40px auto">
   <h1>{title}</h1>
   <div class="sub">{_esc(gwui.brand())} · {_esc(C.instance_identity()["web_host"])}</div>
+  <div class="sub" style="margin-top:6px">{'Welcome back — log in to your panel (Monitor · Hosting · Terminal · File Explorer).' if is_login else 'Create your free panel account for SSH VPS + bot servers. You can upgrade or buy a dedicated VPS later.'}</div>
   <form id="authForm" novalidate>
     <label for="username">Username</label>
     <input class="inp" id="username" pattern="[a-z_][a-z0-9_-]{{0,31}}" required autocomplete="username" aria-describedby="usernameErr">
@@ -2016,7 +2327,10 @@ $('twofaForm').addEventListener('submit',function(e){{
 DASHBOARD_JS = r"""
 "use strict";
 function $(id){return document.getElementById(id);}
-function esc(s){var d=document.createElement("span");d.textContent=(s==null?"":String(s));return d.innerHTML;}
+function esc(s){var d=document.createElement("span");d.textContent=(s==null?"":String(s));
+  /* innerHTML escapes &<> only; quotes must go too, esc() is used inside
+     value="..." attributes and onclick='fn("...")' / loadFiles('...') */
+  return d.innerHTML.replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 function fmtBytes(n){n=+n||0;var u=["B","KB","MB","GB"];var i=0;while(n>=1024&&i<3){n/=1024;i++;}return n.toFixed(1)+" "+u[i];}
 var ME=null,SERVERS=[],CURRENT=null,VPS_ORDERS=[],VPS_CATALOG={},VPS_DISKS=[5,10,25];
 function api(path,method,body){
@@ -2779,10 +3093,10 @@ def render_dashboard() -> str:
 <div class="studio">
 <aside class="sidebar">
   <div class="brand">{gwui.brand_html()}</div>
+  <button class="navbtn active" id="nav-monitor" onclick="showView('monitor')" aria-current="page"><span class="dot"></span>Monitor</button>
+  <button class="navbtn" id="nav-hosting" onclick="showView('hosting')"><span class="dot"></span>Hosting</button>
   <button class="navbtn" id="nav-terminal" onclick="showView('terminal')"><span class="dot"></span>Terminal</button>
   <button class="navbtn" id="nav-files" onclick="showView('files')"><span class="dot"></span>File Explorer</button>
-  <button class="navbtn" id="nav-hosting" onclick="showView('hosting')"><span class="dot"></span>Hosting</button>
-  <button class="navbtn active" id="nav-monitor" onclick="showView('monitor')"><span class="dot"></span>Monitor</button>
   <a class="navbtn" id="adminLink" href="/admin" style="display:none;text-decoration:none"><span class="dot"></span>Admin</a>
   <a class="navbtn" href="/" style="text-decoration:none"><span class="dot"></span>Home</a>
   <div class="sidefoot">
@@ -2851,28 +3165,8 @@ def render_dashboard() -> str:
 </section>
 
 <section class="view" id="view-hosting">
-<div class="card" id="vpsBuyCard"><h2>Buy dedicated VPS — your own instance</h2>
-<div class="sub">Choose specs and buy: a brand-new dedicated instance is created for you with its
-own disk, SSH user (password or key) and Termius host/port. Max 1 dedicated VPS per customer.
-Payment is manual — see payment info in Plans below.</div>
-<div class="grid" id="vpsCards" style="margin-top:14px"></div>
-<label>Specs</label><select class="inp" id="vpsPlan"></select>
-<label>Disk</label><select class="inp" id="vpsDisk"></select>
-<label>SSH username</label><input class="inp" id="vpsUser" pattern="[a-z_][a-z0-9_-]{{0,31}}" aria-describedby="vpsUserErr">
-<div class="field-err" id="vpsUserErr" role="alert"></div>
-<label>SSH public key (optional if password set)</label>
-<textarea class="inp mono" id="vpsKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea>
-<label>SSH password (optional if key set, min 12 characters)</label>
-<input class="inp" type="password" id="vpsPw" autocomplete="new-password" placeholder="strong SSH password" aria-describedby="vpsAuthErr">
-<div class="field-err" id="vpsAuthErr" role="alert"></div>
-<label style="text-transform:none;letter-spacing:0"><input type="checkbox" id="vpsGenPw">
-Generate a password for me (shown once)</label>
-<pre class="mono" id="vpsGenPwOut" style="display:none"></pre>
-<div class="buysummary" id="vpsBuySummary" aria-live="polite"><b>Order summary</b>
-<div class="sub">Choose specs above — price and disk update here before you confirm.</div></div>
-<div style="margin-top:14px"><button class="btn pr" id="vpsBuyBtn" onclick="buyVps(this)">Buy VPS</button></div>
-<h2 style="margin-top:22px">My dedicated VPS</h2>
-<div id="vpsOrders"></div></div>
+<h2 style="margin-top:20px">My servers</h2>
+<div id="servers"></div>
 <div class="card"><h2>Create server</h2>
 <form id="createForm" novalidate>
   <label>Server name</label><input class="inp" id="cName" pattern="[a-z0-9][a-z0-9_-]{{0,31}}" required placeholder="my-bot" aria-describedby="cNameErr">
@@ -2896,6 +3190,28 @@ Generate a password for me (shown once)</label>
   <pre class="mono" id="cGenPwOut" style="display:none"></pre></div>
   <div style="margin-top:14px"><button class="btn pr" id="createBtn" type="submit">Create server</button></div>
 </form></div>
+<div class="card" id="vpsBuyCard"><h2>Buy dedicated VPS — your own instance</h2>
+<div class="sub">Choose specs and buy: a brand-new dedicated instance is created for you with its
+own disk, SSH user (password or key) and Termius host/port. Max 1 dedicated VPS per customer.
+Payment is manual — see payment info in Plans below.</div>
+<div class="grid" id="vpsCards" style="margin-top:14px"></div>
+<label>Specs</label><select class="inp" id="vpsPlan"></select>
+<label>Disk</label><select class="inp" id="vpsDisk"></select>
+<label>SSH username</label><input class="inp" id="vpsUser" pattern="[a-z_][a-z0-9_-]{{0,31}}" aria-describedby="vpsUserErr">
+<div class="field-err" id="vpsUserErr" role="alert"></div>
+<label>SSH public key (optional if password set)</label>
+<textarea class="inp mono" id="vpsKey" placeholder="ssh-ed25519 AAAA... you@host"></textarea>
+<label>SSH password (optional if key set, min 12 characters)</label>
+<input class="inp" type="password" id="vpsPw" autocomplete="new-password" placeholder="strong SSH password" aria-describedby="vpsAuthErr">
+<div class="field-err" id="vpsAuthErr" role="alert"></div>
+<label style="text-transform:none;letter-spacing:0"><input type="checkbox" id="vpsGenPw">
+Generate a password for me (shown once)</label>
+<pre class="mono" id="vpsGenPwOut" style="display:none"></pre>
+<div class="buysummary" id="vpsBuySummary" aria-live="polite"><b>Order summary</b>
+<div class="sub">Choose specs above — price and disk update here before you confirm.</div></div>
+<div style="margin-top:14px"><button class="btn pr" id="vpsBuyBtn" onclick="buyVps(this)">Buy VPS</button></div>
+<h2 style="margin-top:22px">My dedicated VPS</h2>
+<div id="vpsOrders"></div></div>
 <div class="card" id="plansCard"><h2>Plans & upgrade</h2>{plan_rows}<div class="sub" id="payInfo" style="margin-top:8px"></div></div>
 <div class="card"><h2>Security · Two-factor authentication (2FA)</h2>
 <div class="sub" id="twofaStatus">loading…</div>
@@ -2928,8 +3244,6 @@ Generate a password for me (shown once)</label>
   <div style="margin-top:10px"><button class="btn danger" onclick="disable2fa(this)">Disable 2FA</button></div>
   <div class="sub">Disabling logs you out everywhere. Replacing the authenticator also needs the password + current code above.</div>
 </div></div>
-<h2 style="margin-top:20px">My servers</h2>
-<div id="servers"></div>
 </section>
 </main>
 </div>

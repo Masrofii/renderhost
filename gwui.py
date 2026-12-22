@@ -249,6 +249,15 @@ border:1px solid var(--line);background:var(--panel2);color:var(--muted);white-s
 .summary-card .v{font-size:26px;font-weight:800;margin-top:5px;line-height:1.15}
 .summary-card .s{color:var(--muted);font-size:12.5px;margin-top:3px;line-height:1.5}
 .cta-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
+.landing-section{margin-top:26px}.landing-section>h2{font-size:22px;margin:0 0 6px}
+.landing-section>.sub{margin-bottom:14px;max-width:820px}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.step{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px}
+.step .n{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:var(--accent);
+color:#04120c;font-weight:800;margin-bottom:10px}.step h3{margin:0 0 6px;font-size:16px}
+details.card>summary,details.faq>summary{cursor:pointer;font-weight:700;color:var(--txt)}
+details.faq{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin-top:10px}details.faq .sub{margin-top:8px}
 .table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 [id]{scroll-margin-top:84px}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
@@ -416,6 +425,7 @@ def topnav(active: str = "") -> str:
     {shop_links}
     <a href="/#status">Status</a>
     <a href="/#connect">Connect</a>
+    <a href="/#faq">FAQ</a>
     <span id="sessionNav" style="display:contents">
       <a href="/login">Login</a>
       {register_link}
@@ -430,13 +440,15 @@ def footer() -> str:
     if ident["is_child"]:
         tagline = f"dedicated VPS · {_esc(ident['web_host'])}"
         links = ('<a href="/">Home</a><a href="/#status">Status</a>'
-                 '<a href="/#connect">Connect</a><a href="/login">Login</a>'
+                 '<a href="/#connect">Connect</a><a href="/#how">How it works</a>'
+                 '<a href="/#faq">FAQ</a><a href="/login">Login</a>'
                  '<a href="/panel">Panel</a><a href="/admin">Admin</a>')
     else:
         tagline = "SSH VPS + bot hosting, one connected project"
         links = ('<a href="/">Home</a><a href="/#plans">Plans</a>'
                  '<a href="/#dedicated">Dedicated VPS</a>'
                  '<a href="/#status">Status</a><a href="/#connect">Connect</a>'
+                 '<a href="/#how">How it works</a><a href="/#faq">FAQ</a>'
                  '<a href="/#signup">Request account</a>'
                  '<a href="/login">Login</a><a href="/register">Register</a>'
                  '<a href="/panel">Panel</a><a href="/admin">Admin</a>')

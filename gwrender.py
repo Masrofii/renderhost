@@ -143,7 +143,7 @@ def price_label(plan: str, disk_gb=None, period: str = "30d") -> str:
     """Sell-price label for a plan (+ disk add-on when given)."""
     spec = catalog().get(str(plan or ""), {})
     total = float(spec.get("price_usd") or 0)
-    if disk_gb is not None:
+    if disk_gb is not None and not isinstance(disk_gb, bool):
         try:
             total += max(0, int(disk_gb)) * DISK_COST_PER_GB_USD
         except (TypeError, ValueError):
@@ -490,7 +490,10 @@ def build_create_payload(order: dict, owner_usernames: str = "",
         disk_gb = int(order.get("disk_gb"))
     except (TypeError, ValueError):
         disk_gb = 0
-    if isinstance(order.get("disk_gb"), bool) or disk_gb not in DISK_CHOICES_GB:
+    if isinstance(order.get("disk_gb"), bool) \
+            or (isinstance(order.get("disk_gb"), float)
+                and not order["disk_gb"].is_integer()) \
+            or disk_gb not in DISK_CHOICES_GB:
         raise RenderError(
             "disk_gb must be one of "
             + ", ".join(str(d) for d in DISK_CHOICES_GB) + " GB")

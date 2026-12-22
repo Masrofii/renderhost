@@ -40,7 +40,18 @@ CLOUDFLARED_BIN = "/usr/local/bin/cloudflared"
 TAILSCALE_BIN = "/usr/local/bin/tailscale"
 TAILSCALED_BIN = "/usr/local/bin/tailscaled"
 SSH_CLIENT_BIN = "/usr/bin/ssh"
+FRPC_BIN = "/usr/local/bin/frpc"
+PLAYIT_BIN = "/usr/local/bin/playit"
 
+
+def _flag(value) -> bool:
+    """Strict boolean: JSON true / 1 / 'true'/'yes'/'on' only.
+    'false' (string) must NOT act as true."""
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 1
+    return str(value or "").strip().lower() in ("true", "yes", "on", "1")
 
 def tailscale_configured() -> bool:
     # One key, either name: TS_AUTH_KEY (current) or TAILSCALE_AUTHKEY (legacy).
@@ -52,10 +63,11 @@ def tailscale_funnel_port() -> int:
 
 
 def mask_secret(text: str, secret: str) -> str:
-    """Never let a credential leak into component logs."""
+    """Never let a credential leak into component logs: exact secret
+    first, then the generic secret-shape masking from gwcommon."""
     if secret and secret in text:
-        return text.replace(secret, "***")
-    return text
+        text = text.replace(secret, "***")
+    return C.mask_secret_text(text)
 
 
 # --------------------------------------------------------------------------- small utils
@@ -322,9 +334,13 @@ class GatewayRuntime:
     def __init__(self):
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
-        self.procs: dict[str, subprocess.Popen | None] = {"sshd": None, "cloudflared": None, "tailscale": None, "pinggy": None}
+        self.procs: dict[str, subprocess.Popen | None] = {"sshd": None, "cloudflared": None, "tailscale": None, "pinggy": None, "frp": None, "playit": None}
         self.pinggy_failures = 0
         self._pinggy_exit_pid = None
+        self.frp_failures = 0
+        self._frp_exit_pid = None
+        self.playit_failures = 0
+        self._playit_exit_pid = None
         self.log_handles: dict[str, object] = {}
         self.pending_repairs: dict[str, str] = {}
         self.next_retry: dict[str, float] = {}
@@ -367,6 +383,12 @@ class GatewayRuntime:
                 "pinggy": {"alive": False, "pid": None, "restarts": 0, "last_restart": None,
                             "enabled": C.pinggy_enabled(), "address": None,
                             "provider": "pinggy", "error": None},
+                "frp": {"alive": False, "pid": None, "restarts": 0, "last_restart": None,
+                        "enabled": C.frp_enabled(), "configured": C.frp_configured(),
+                        "address": None, "provider": "frp", "error": None},
+                "playit": {"alive": False, "pid": None, "restarts": 0, "last_restart": None,
+                           "enabled": C.playit_enabled(), "configured": C.playit_configured(),
+                           "address": None, "provider": "playit", "error": None},
             },
             "quota": {"interval_sec": C.quota_interval_sec(), "over_quota": [], "last_kill": None},
         }
@@ -508,7 +530,7 @@ class GatewayRuntime:
                     return False
                 # Stale endpoint from a previous run must not be shown
                 # as working while the new relay connects.
-                C.clear_public_ssh()
+                C.clear_public_ssh("pinggy")
                 comp0 = self.health["components"]["pinggy"]
                 comp0["address"] = None
                 comp0["error"] = None
@@ -521,6 +543,48 @@ class GatewayRuntime:
                                         stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT,
                                         start_new_session=True)
+            elif name == "frp":
+                if not C.frp_configured():
+                    return False
+                exe = FRPC_BIN if os.path.isfile(FRPC_BIN) else (shutil_which("frpc") or FRPC_BIN)
+                comp0 = self.health["components"]["frp"]
+                if not os.path.isfile(exe):
+                    self.log("frpc not in image (Dockerfile installs pinned frp); stable relay stays down")
+                    comp0["alive"] = False
+                    comp0["error"] = "frpc missing from image"
+                    return False
+                try:
+                    cfg_path = C.write_frp_client_config()
+                except (OSError, ValueError) as exc:
+                    comp0["alive"] = False
+                    comp0["error"] = str(exc)
+                    self.log(f"frp config error: {exc}")
+                    return False
+                C.clear_public_ssh("frp")
+                comp0["address"] = None
+                comp0["error"] = None
+                comp0["enabled"] = True
+                comp0["configured"] = True
+                proc = subprocess.Popen([exe, "-c", cfg_path], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+            elif name == "playit":
+                if not C.playit_configured():
+                    return False
+                exe = PLAYIT_BIN if os.path.isfile(PLAYIT_BIN) else (shutil_which("playit") or PLAYIT_BIN)
+                comp0 = self.health["components"]["playit"]
+                if not os.path.isfile(exe):
+                    comp0["alive"] = False; comp0["error"] = "playit agent missing from image"
+                    self.log("playit agent not in image; static relay stays down")
+                    return False
+                C.clear_public_ssh("playit")
+                comp0["address"] = None; comp0["error"] = None
+                comp0["enabled"] = True; comp0["configured"] = True
+                env = os.environ.copy()
+                env["SECRET_KEY"] = C.playit_secret()
+                proc = subprocess.Popen([exe], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        env=env, start_new_session=True)
             else:
                 return False
             self.procs[name] = proc
@@ -535,6 +599,12 @@ class GatewayRuntime:
             if name == "pinggy":
                 threading.Thread(target=self._pinggy_reader, args=(proc,),
                                  daemon=True, name="pinggy-reader").start()
+            if name == "frp":
+                threading.Thread(target=self._frp_reader, args=(proc,),
+                                 daemon=True, name="frp-reader").start()
+            if name == "playit":
+                threading.Thread(target=self._playit_reader, args=(proc,),
+                                 daemon=True, name="playit-reader").start()
             return True
         except Exception as exc:
             self.log(f"failed to start {name}: {exc}")
@@ -584,11 +654,101 @@ class GatewayRuntime:
             # Only clear if this proc is still the current one (a newer
             # relay may already have published a fresh address).
             if self.procs.get("pinggy") is proc:
-                C.clear_public_ssh()
+                C.clear_public_ssh("pinggy")
                 comp["address"] = None
                 if not self.stop_event.is_set():
                     comp["error"] = comp.get("error") or \
                         "pinggy relay disconnected; restarting with backoff"
+                with self.lock:
+                    self.write_health_locked()
+
+    def _frp_reader(self, proc) -> None:
+        """Drain frpc output: mask token, log, publish stable endpoint
+        only on proxy-start success (login alone is not proof)."""
+        comp = self.health["components"]["frp"]
+        log_path = os.path.join(C.log_dir(), "frp.log")
+        try:
+            if proc.stdout is not None:
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    safe = mask_secret(line, C.frp_token())
+                    try:
+                        os.makedirs(C.log_dir(), exist_ok=True)
+                        with open(log_path, "a", encoding="utf-8") as f:
+                            f.write(safe + "\n")
+                    except OSError:
+                        pass
+                    event = C.frp_log_event(line)
+                    if event == "ready":
+                        cfg = C.frp_config()
+                        host, port = cfg["public_host"], cfg["remote_port"]
+                        try:
+                            C.write_public_ssh(host, port, "frp")
+                        except (OSError, ValueError) as exc:
+                            comp["error"] = f"public endpoint write failed: {exc}"
+                            continue
+                        comp["address"] = f"{host}:{port}"
+                        comp["error"] = None
+                        self.frp_failures = 0
+                        self.log(f"frp relay ready: stable Termius host {host} port {port} (fixed, does not rotate)")
+                        with self.lock:
+                            self.write_health_locked()
+                    elif event == "error":
+                        comp["error"] = safe[:300]
+        except Exception as exc:
+            comp["error"] = f"frp reader error: {exc}"
+        finally:
+            if self.procs.get("frp") is proc:
+                C.clear_public_ssh("frp")
+                comp["address"] = None
+                if not self.stop_event.is_set():
+                    comp["error"] = comp.get("error") or "frp relay disconnected; restarting with backoff"
+                with self.lock:
+                    self.write_health_locked()
+
+    def _playit_reader(self, proc) -> None:
+        """Drain playit output, mask secret, publish static PLAYIT_ADDRESS
+        once agent reports ready (or after first output line if address
+        configured and no error seen)."""
+        comp = self.health["components"]["playit"]
+        log_path = os.path.join(C.log_dir(), "playit.log")
+        published = False
+        try:
+            if proc.stdout is not None:
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    safe = mask_secret(line, C.playit_secret())
+                    try:
+                        os.makedirs(C.log_dir(), exist_ok=True)
+                        with open(log_path, "a", encoding="utf-8") as f:
+                            f.write(safe + "\n")
+                    except OSError:
+                        pass
+                    event = C.playit_log_event(line)
+                    if event == "error":
+                        comp["error"] = safe[:300]
+                    if not published and event != "error":
+                        addr = C.playit_address()
+                        if addr:
+                            try:
+                                C.write_public_ssh(addr["host"], addr["port"], "playit")
+                                comp["address"] = f"{addr['host']}:{addr['port']}"
+                                comp["error"] = None
+                                self.playit_failures = 0
+                                published = True
+                                self.log(f"playit relay ready: static Termius host {addr['host']} port {addr['port']}")
+                                with self.lock:
+                                    self.write_health_locked()
+                            except (OSError, ValueError) as exc:
+                                comp["error"] = f"public endpoint write failed: {exc}"
+        except Exception as exc:
+            comp["error"] = f"playit reader error: {exc}"
+        finally:
+            if self.procs.get("playit") is proc:
+                C.clear_public_ssh("playit")
+                comp["address"] = None
+                if not self.stop_event.is_set():
+                    comp["error"] = comp.get("error") or "playit relay disconnected; restarting with backoff"
                 with self.lock:
                     self.write_health_locked()
 
@@ -649,8 +809,7 @@ class GatewayRuntime:
                 out = mask_secret((res.stdout or "") + (res.stderr or ""), key)
                 self.log(f"tailscale up rc={res.returncode}: {out.strip()[:300]}")
                 if res.returncode != 0:
-                    comp["error"] = ("tailscale up failed (auth key consumed/"
-                                     "expired or node needs approval?)")
+                    comp["error"] = "tailscale up failed: " + C.tailscale_error_hint(out)
                     comp["funnel"] = False
                     comp["serve"] = False
                     return
@@ -681,7 +840,8 @@ class GatewayRuntime:
                 comp[label] = res.returncode == 0
                 if res.returncode != 0:
                     comp["error"] = (f"tailscale {label} failed: "
-                                     + out.strip()[-240:])
+                                     + C.tailscale_error_hint(out)
+                                     + " | " + out.strip()[-160:])
                 elif label == "funnel":
                     comp["error"] = None
             if comp.get("funnel"):
@@ -725,9 +885,17 @@ class GatewayRuntime:
             self.health["components"][name]["attempted"] = True
             if ok:
                 self.next_retry.pop(name, None)
-            elif name == "pinggy":
-                self.pinggy_failures += 1
-                delay = min(300, 10 * (2 ** min(self.pinggy_failures - 1, 5)))
+            elif name in ("pinggy", "frp", "playit"):
+                if name == "pinggy":
+                    self.pinggy_failures += 1
+                    failures = self.pinggy_failures
+                elif name == "frp":
+                    self.frp_failures += 1
+                    failures = self.frp_failures
+                else:
+                    self.playit_failures += 1
+                    failures = self.playit_failures
+                delay = min(300, 10 * (2 ** min(failures - 1, 5)))
                 self.next_retry[name] = time.time() + delay
             else:
                 self.next_retry[name] = time.time() + (600 if name == "tailscale" else 10)
@@ -755,6 +923,10 @@ class GatewayRuntime:
                 names.append("tailscale")
             if C.pinggy_enabled():
                 names.append("pinggy")
+            if C.frp_configured():
+                names.append("frp")
+            if C.playit_configured():
+                names.append("playit")
             for name in names:
                 proc = self.procs.get(name)
                 alive = proc is not None and proc.poll() is None
@@ -771,6 +943,25 @@ class GatewayRuntime:
                 initial = not comp.get("attempted")
                 if not initial and not reason:
                     reason = "component down"
+                if name == "frp" and proc is not None \
+                        and self._frp_exit_pid != proc.pid:
+                    self._frp_exit_pid = proc.pid
+                    comp["alive"] = False
+                    comp["pid"] = None
+                    self.frp_failures += 1
+                    delay = min(300, 10 * (2 ** min(self.frp_failures - 1, 5)))
+                    self.next_retry[name] = time.time() + delay
+                    self.log(f"frp relay exited rc={proc.returncode}; restart in {delay}s (failure #{self.frp_failures})")
+                    continue
+                if name == "playit" and proc is not None \
+                        and self._playit_exit_pid != proc.pid:
+                    self._playit_exit_pid = proc.pid
+                    comp["alive"] = False; comp["pid"] = None
+                    self.playit_failures += 1
+                    delay = min(300, 10 * (2 ** min(self.playit_failures - 1, 5)))
+                    self.next_retry[name] = time.time() + delay
+                    self.log(f"playit relay exited rc={proc.returncode}; restart in {delay}s (failure #{self.playit_failures})")
+                    continue
                 if name == "pinggy" and proc is not None \
                         and self._pinggy_exit_pid != proc.pid:
                     # Relay exited (free session expired / network):
@@ -797,6 +988,10 @@ class GatewayRuntime:
                 allowed.append("tailscale")
             if C.pinggy_enabled():
                 allowed.append("pinggy")
+            if C.frp_configured():
+                allowed.append("frp")
+            if C.playit_configured():
+                allowed.append("playit")
             if component not in allowed:
                 return False, "unknown component"
             if component == "cloudflared" and not self.tunnel_configured:
@@ -805,6 +1000,10 @@ class GatewayRuntime:
                 return False, "tailscale relay is not configured"
             if component == "pinggy" and not C.pinggy_enabled():
                 return False, "pinggy relay is disabled"
+            if component == "frp" and not C.frp_configured():
+                return False, "frp relay is not configured"
+            if component == "playit" and not C.playit_configured():
+                return False, "playit relay is not configured"
             prob = self.procs.get(component)
             if prob is None or prob.poll() is not None:
                 return False, "component is not running"
@@ -865,8 +1064,8 @@ class GatewayRuntime:
         pubkeys = payload.get("pubkeys")
         quota_mb = payload.get("quota_mb")
         set_password = payload.get("password")
-        generate = bool(payload.get("generate_password"))
-        disable_pw = bool(payload.get("disable_password")) or \
+        generate = _flag(payload.get("generate_password"))
+        disable_pw = _flag(payload.get("disable_password")) or \
             payload.get("password_login") is False
         if set_password is not None and not isinstance(set_password, str):
             return 400, {"ok": False, "error": "password must be a string"}
@@ -1014,7 +1213,7 @@ class GatewayRuntime:
 
     def admin_processes(self) -> dict:
         procs = C.list_processes()
-        markers = ("sshd", "cloudflared", "gateway.py", "tailscaled", "pinggy")
+        markers = ("sshd", "cloudflared", "gateway.py", "tailscaled", "pinggy", "frpc", "playit")
         for p in procs:
             hay = p["cmdline"] + " " + p["comm"]
             p["managed"] = any(m in hay for m in markers)
@@ -1022,7 +1221,7 @@ class GatewayRuntime:
 
     def admin_logs(self, file_name: str, n: int) -> tuple[int, dict]:
         base = os.path.basename(file_name or "")
-        allowed = {"gateway.log", "sshd.log", "cloudflared.log", "tailscale.log", "pinggy.log", "quota.log"}
+        allowed = {"gateway.log", "sshd.log", "cloudflared.log", "tailscale.log", "pinggy.log", "frp.log", "playit.log", "quota.log"}
         if base not in allowed:
             return 400, {"ok": False, "error": "invalid log file"}
         path = os.path.join(C.log_dir(), base)
@@ -1162,6 +1361,8 @@ class GatewayRuntime:
                 "sshd_raw_lines": len(sshd_raw),
                 "cloudflared": tail(os.path.join(C.log_dir(), "cloudflared.log"), 40),
                 "pinggy": [mask_secret(ln, C.pinggy_token()) for ln in tail(os.path.join(C.log_dir(), "pinggy.log"), 40)],
+                "frp": [mask_secret(ln, C.frp_token()) for ln in tail(os.path.join(C.log_dir(), "frp.log"), 40)],
+                "playit": [mask_secret(ln, C.playit_secret()) for ln in tail(os.path.join(C.log_dir(), "playit.log"), 40)],
                 "gateway": tail(os.path.join(C.log_dir(), "gateway.log"), 80),
             },
             "host_key_fingerprint": self.host_fingerprint,
@@ -1217,6 +1418,12 @@ class GatewayRuntime:
             pg_proc = self.procs.get("pinggy")
             pg_alive = pg_proc is not None and pg_proc.poll() is None
             pg_comp = dict(self.health.get("components", {}).get("pinggy", {}) or {})
+            frp_proc = self.procs.get("frp")
+            frp_alive = frp_proc is not None and frp_proc.poll() is None
+            frp_comp = dict(self.health.get("components", {}).get("frp", {}) or {})
+            pl_proc = self.procs.get("playit")
+            pl_alive = pl_proc is not None and pl_proc.poll() is None
+            pl_comp = dict(self.health.get("components", {}).get("playit", {}) or {})
         port_open = check_tcp("127.0.0.1", SSH_PORT, 0.5) if sshd_alive else False
         t_ready, conns = tunnel_state(0.5) if cf_alive else (False, None)
         # Child VPS instances have no Cloudflare tunnel: health must not
@@ -1231,6 +1438,14 @@ class GatewayRuntime:
                        "address": pg_comp.get("address"),
                        "provider": pg_comp.get("provider") or "pinggy",
                        "error": pg_comp.get("error")},
+            "frp": {"alive": frp_alive, "enabled": C.frp_enabled(),
+                    "configured": C.frp_configured(),
+                    "address": frp_comp.get("address"),
+                    "provider": "frp", "error": frp_comp.get("error")},
+            "playit": {"alive": pl_alive, "enabled": C.playit_enabled(),
+                       "configured": C.playit_configured(),
+                       "address": pl_comp.get("address"),
+                       "provider": "playit", "error": pl_comp.get("error")},
             "http": {"alive": http_alive},
             "interval_sec": interval,
             "checks": checks,
@@ -1304,7 +1519,7 @@ class GatewayRuntime:
             health = copy.deepcopy(self.health)
             net = copy.deepcopy(self.net)
             fp = self.host_fingerprint
-            for name in ("sshd", "cloudflared", "tailscale", "pinggy"):
+            for name in ("sshd", "cloudflared", "tailscale", "pinggy", "frp", "playit"):
                 proc = self.procs.get(name)
                 alive = proc is not None and proc.poll() is None
                 comp = health.get("components", {}).get(name, {})
@@ -1333,6 +1548,12 @@ class GatewayRuntime:
                 "provider": "pinggy",
                 "error": (health.get("components", {}).get("pinggy", {}) or {}).get("error"),
             },
+            "frp": {**C.frp_status(),
+                    "alive": bool((health.get("components", {}).get("frp", {}) or {}).get("alive")),
+                    "error": (health.get("components", {}).get("frp", {}) or {}).get("error")},
+            "playit": {**C.playit_status(),
+                       "alive": bool((health.get("components", {}).get("playit", {}) or {}).get("alive")),
+                       "error": (health.get("components", {}).get("playit", {}) or {}).get("error")},
             "public_ssh": C.public_ssh_address(),
             "connect": C.connect_info("user"),
         }
@@ -1740,13 +1961,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     extra = {}
                     if token:
                         extra["Set-Cookie"] = (f"gw_panel_session={token}; Path=/; HttpOnly; "
-                                               f"SameSite=Lax; Max-Age={gwpanel.SESSION_TTL}")
+                                               f"SameSite=Lax; Secure; Max-Age={gwpanel.SESSION_TTL}")
                     self._send(code, json.dumps(obj).encode(), "application/json", extra=extra)
                     return
                 if parsed.path == "/panel/api/logout":
                     panel.logout(self._panel_token())
                     self._send(200, b'{"ok": true}', "application/json",
-                               extra={"Set-Cookie": "gw_panel_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"})
+                               extra={"Set-Cookie": "gw_panel_session=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0"})
                     return
                 name = self._panel_user()
                 if not name:
@@ -1779,7 +2000,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if parsed.path.endswith("/disable") and obj.get("ok"):
                         # sessions were revoked server-side; drop the cookie too
                         extra["Set-Cookie"] = ("gw_panel_session=; Path=/; HttpOnly; "
-                                               "SameSite=Lax; Max-Age=0")
+                                               "SameSite=Lax; Secure; Max-Age=0")
                     self._send(code, json.dumps(obj).encode(),
                                "application/json", extra=extra)
                     return
@@ -1993,12 +2214,24 @@ def main() -> int:
         runtime.ensure_component("tailscale", initial=True)
     else:
         runtime.log("no Tailscale auth key (TS_AUTH_KEY/TAILSCALE_AUTHKEY); tailscaled off, cloudflared fallback only")
+    if C.frp_configured():
+        _fc = C.frp_config()
+        runtime.log(f"FRP stable relay enabled: {_fc['public_host']}:{_fc['remote_port']} fixed Termius address")
+        runtime.ensure_component("frp", initial=True)
+    elif C.frp_config()["any_set"]:
+        runtime.log("FRP relay env set but incomplete/invalid: " + "; ".join(C.frp_config()["errors"] or ["missing FRP_SERVER_ADDR/FRP_TOKEN/FRP_REMOTE_PORT"]))
+    if C.playit_configured():
+        _pa = C.playit_address()
+        runtime.log(f"playit static relay enabled: {_pa['host']}:{_pa['port']}")
+        runtime.ensure_component("playit", initial=True)
+    elif C.playit_config()["errors"]:
+        runtime.log("playit env invalid: " + "; ".join(C.playit_config()["errors"]))
     if C.pinggy_enabled():
         runtime.log("Pinggy public TCP relay enabled (Termius host:port); "
                     + ("token form" if C.pinggy_token() else "free form, address can change"))
         runtime.ensure_component("pinggy", initial=True)
     else:
-        C.clear_public_ssh()
+        C.clear_public_ssh("pinggy")
         runtime.log("PINGGY_ENABLED=0; public TCP relay off")
     try:
         runtime.quota_scan_once()

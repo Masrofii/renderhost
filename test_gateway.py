@@ -28,6 +28,251 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"FAIL  {name}  {detail}")
 
 
+def audit_checks() -> None:
+    """Regression checks for the function audit: validation, error paths,
+    stuck VPS orders, rate limits, and JS route/id wiring. Runs in its own
+    data dir so it cannot disturb the checks above."""
+    import re as _re
+
+    import gwpanel as P
+    import gwmonitor as M
+    import gwrender as R
+
+    saved = {k: os.environ.get(k) for k in (
+        "GATEWAY_DATA_DIR", "PANEL_OWNER_USERNAMES", "PANEL_REGISTRATION",
+        "VPS_AUTO_PROVISION", "RENDER_API_KEY", "RENDER_OWNER_ID")}
+    os.environ["GATEWAY_DATA_DIR"] = os.path.join(TMP, "audit")
+    os.environ["PANEL_OWNER_USERNAMES"] = "siteowner"
+    os.environ.pop("PANEL_REGISTRATION", None)
+    os.environ["VPS_AUTO_PROVISION"] = "0"
+    os.environ["RENDER_API_KEY"] = "audit-test-key"
+    os.environ["RENDER_OWNER_ID"] = "audit-owner"
+    try:
+        class _FakeRender:
+            def __init__(self):
+                self.resp = {}
+            def create_service(self, payload):
+                return self.resp
+            def suspend_service(self, sid):
+                return {}
+            def resume_service(self, sid):
+                return {}
+            def delete_service(self, sid):
+                return {}
+        fake = _FakeRender()
+        panel = P.Panel(
+            ssh_upsert=lambda p: (200, {"ok": True}),
+            ssh_delete=lambda n: (200, {"ok": True}),
+            render_client=fake)
+        panel.register({"username": "alice", "password": "hunter2pass"},
+                       ip="10.0.0.1")
+
+        # plan expiry: NaN/inf must not store invalid JSON / never expire
+        check("audit: plan days/expires NaN+inf rejected",
+              panel.admin_set_plan({"username": "alice", "plan": "premium",
+                                    "days": float("nan")})[0] == 400
+              and panel.admin_set_plan({"username": "alice", "plan": "premium",
+                                        "expires": float("inf")})[0] == 400
+              and panel.admin_set_plan({"username": "alice", "plan": "premium",
+                                        "expires": float("nan")})[0] == 400)
+        check("audit: corrupt plan_expires -> free, no crash",
+              P.effective_plan({"plan": "premium",
+                                "plan_expires": float("nan")}) == "free"
+              and P.effective_plan({"plan": "premium",
+                                    "plan_expires": "junk"}) == "free")
+        panel.admin_set_plan({"username": "alice", "plan": "premium",
+                              "days": 30})
+
+        code, obj = panel.create_server(
+            "alice", {"name": "bot1", "type": "bot", "template": "python"})
+        bot = obj["server"]
+        ws = panel.workspace(bot)
+        os.makedirs(os.path.join(ws, "adir"), exist_ok=True)
+        check("audit: files_write to folder / under a file -> 400, no raise",
+              panel.files_write("alice", bot["id"],
+                                {"path": "adir", "content": "x"})[0] == 400
+              and panel.files_write("alice", bot["id"],
+                                    {"path": "main.py/sub.txt",
+                                     "content": "x"})[0] == 400)
+        with open(os.path.join(ws, "target.txt"), "w") as fh:
+            fh.write("keep")
+        os.symlink("/etc/passwd", os.path.join(ws, "extlink"))
+        check("audit: delete external symlink removes link only",
+              panel.files_delete("alice", bot["id"],
+                                 {"path": "extlink"})[0] == 200
+              and not os.path.lexists(os.path.join(ws, "extlink"))
+              and os.path.isfile("/etc/passwd"))
+        check("audit: env newline key + >50 total + control-char command rejected",
+              panel.update_settings("alice", bot["id"],
+                                    {"env": {"ABC\n": "x"}})[0] == 400
+              and panel.update_settings(
+                  "alice", bot["id"],
+                  {"env": {f"K{i}": "v" for i in range(50)}})[0] == 200
+              and panel.update_settings("alice", bot["id"],
+                                        {"env": {"ONE_MORE": "v"}})[0] == 400
+              and panel.update_settings(
+                  "alice", bot["id"],
+                  {"command": "python3\nmain.py"})[0] == 400)
+        before = panel._load()["servers"][bot["id"]]["command"]
+        panel.update_settings("alice", bot["id"],
+                              {"command": "python3 other.py",
+                               "env": {"BAD-NAME": "x"}})
+        check("audit: bad env does not half-apply command change",
+              panel._load()["servers"][bot["id"]]["command"] == before)
+        check("audit: unknown power action -> 400, bot not started",
+              panel.power("alice", bot["id"], "bogus")[0] == 400
+              and panel._load()["servers"][bot["id"]]["desired"] == "stopped"
+              and bot["id"] not in panel.procs)
+        check("audit: kill pid float/bool -> 400 (no truncation)",
+              panel.kill_process("alice", {"pid": 123.9})[0] == 400
+              and panel.kill_process("alice", {"pid": True})[0] == 400
+              and M.list_processes(limit=True) is not None)
+
+        code, obj = panel.create_server(
+            "alice", {"name": "vps1", "type": "ssh-vps",
+                      "generate_password": True})
+        vps = obj["server"]
+        check("audit: power on ssh-vps -> 400",
+              panel.power("alice", vps["id"], "stop")[0] == 400
+              and panel.power("alice", vps["id"], "restart")[0] == 400)
+        check("audit: disable_password 'false' string does not disable",
+              panel.update_ssh_password(
+                  "alice", vps["id"], {"disable_password": "false"})[0] == 400)
+        check("audit: suspend 'false' string does not suspend",
+              panel.admin_suspend({"username": "alice",
+                                   "suspended": "false"})[0] == 200
+              and panel._load()["users"]["alice"]["suspended"] is False
+              and panel.admin_suspend({"username": "alice",
+                                       "suspended": "banana"})[0] == 400)
+
+        # dedicated VPS order lifecycle: no stuck provisioning states
+        panel.register({"username": "bob", "password": "hunter2pass"},
+                       ip="10.0.0.2")
+        check("audit: buy disk_gb 10.9 rejected, not truncated",
+              panel.buy_vps("bob", {"plan": "starter", "disk_gb": 10.9,
+                                    "generate_password": True})[0] == 400)
+        code, obj = panel.buy_vps("bob", {"plan": "starter",
+                                          "generate_password": True})
+        oid = obj["order"]["id"]
+        check("audit: resume pending order -> 409, still approvable",
+              code == 201
+              and panel.admin_vps_action(oid, "resume")[0] == 409
+              and panel.admin_vps_action(oid, "suspend")[0] == 409
+              and panel._load()["vps_orders"][oid]["status"]
+              == "pending_payment")
+        code, obj = panel.admin_vps_action(oid, "approve")  # fake returns {}
+        check("audit: provision with no service id -> failed, retryable",
+              code == 502 and obj["order"]["status"] == "failed")
+        fake.resp = {"id": "srv-audit1",
+                     "serviceDetails": {"url": "https://vps-audit.example.com"}}
+        code, obj = panel.admin_vps_action(oid, "approve")
+        check("audit: approve retry after failed provision works",
+              code == 201 and obj["order"]["status"] == "provisioning"
+              and obj["order"]["render_service_id"] == "srv-audit1")
+        check("audit: delete user with live VPS order -> 409 (no orphan)",
+              panel.admin_delete_user({"username": "bob",
+                                       "confirm": True})[0] == 409)
+        check("audit: delete VPS then delete user works",
+              panel.admin_vps_action(oid, "delete",
+                                     {"confirm": True})[0] == 200
+              and panel.admin_delete_user({"username": "bob",
+                                           "confirm": True})[0] == 200)
+        panel.register({"username": "carol", "password": "hunter2pass"},
+                       ip="10.0.0.3")
+        check("audit: buy password + generate_password 'false' is not a clash",
+              panel.buy_vps("carol", {"plan": "starter",
+                                      "password": "Str0ng!Passw0rd",
+                                      "generate_password": "false"})[0] == 201)
+
+        # register failures count toward the rate limit
+        for _ in range(10):
+            panel.register({"username": "BAD NAME",
+                            "password": "hunter2pass"}, ip="9.9.9.9")
+        check("audit: register probing rate-limited after failures",
+              panel.register({"username": "newbie",
+                              "password": "hunter2pass"},
+                             ip="9.9.9.9")[0] == 429)
+        # auth_attempts cannot grow forever on rotating keys
+        panel.auth_attempts.update(
+            {f"login:1.1.1.1:ghost{i}": [time.time() - 1000]
+             for i in range(600)})
+        panel._note_attempt("login:2.2.2.2:alice")
+        check("audit: stale auth_attempts keys pruned",
+              len(panel.auth_attempts) < 100, str(len(panel.auth_attempts)))
+
+        # 2FA enable guessing is capped; disable guessing is rate-limited
+        panel.register({"username": "dave", "password": "hunter2pass"},
+                       ip="10.0.0.4")
+        _, setup = panel.twofa_setup("dave", {})
+        wrong = "000000" if P.totp_code(setup["secret"]) != "000000" \
+            else "111111"
+        codes = [panel.twofa_enable("dave", {"code": wrong})[0]
+                 for _ in range(5)]
+        check("audit: 2fa enable capped at 5 wrong codes, pending cleared",
+              codes[:4] == [401] * 4 and codes[4] == 429
+              and panel.twofa_enable(
+                  "dave", {"code": P.totp_code(setup["secret"])})[0] == 400)
+        _, setup = panel.twofa_setup("dave", {})
+        panel.twofa_enable("dave", {"code": P.totp_code(setup["secret"])})
+        for _ in range(10):
+            panel.twofa_disable("dave", {"password": "wrongpass",
+                                         "code": "000000"})
+        check("audit: 2fa disable rate-limited after wrong passwords",
+              panel.twofa_disable("dave", {"password": "wrongpass",
+                                           "code": "000000"})[0] == 429)
+
+        # corrupt panel.json maps do not crash the panel
+        os.makedirs(os.path.dirname(P.panel_path()), exist_ok=True)
+        with open(P.panel_path(), "w") as fh:
+            fh.write('{"users": [], "servers": "x", "sessions": 3}')
+        check("audit: corrupt panel.json maps tolerated",
+              P.Panel().admin_users()["users"] == [])
+
+        # gwrender strictness
+        try:
+            R.build_create_payload(
+                {"id": "abc123", "user": "bob", "ssh_username": "bob",
+                 "plan": "starter", "disk_gb": 10.9, "pubkeys": [],
+                 "password_hash": ""})
+            payload_ok = False
+        except R.RenderError:
+            payload_ok = True
+        check("audit: gwrender payload disk 10.9 rejected, bool disk no cost",
+              payload_ok and R.price_label("starter", True)
+              == R.price_label("starter"))
+
+        # JS wiring: every literal panel API URL is a real route, every
+        # static element id referenced exists (gwToasts is created by gwui)
+        known = ("/panel/api/register", "/panel/api/login",
+                 "/panel/api/login/2fa", "/panel/api/logout",
+                 "/panel/api/me", "/panel/api/monitor",
+                 "/panel/api/monitor/kill", "/panel/api/servers",
+                 "/panel/api/vps/buy", "/panel/api/2fa/setup",
+                 "/panel/api/2fa/enable", "/panel/api/2fa/disable")
+        dynamic = ("/panel/api/servers/", "/panel/api/vps/")
+        pages = [P.render_dashboard(), P.render_auth_page("login"),
+                 P.render_auth_page("register")]
+        urls, missing_ids = set(), set()
+        for page in pages:
+            urls |= set(_re.findall(r"""["'](/panel/api/[^"']*)["']""", page))
+            ids = set(_re.findall(r'id="([^"]+)"', page))
+            refs = set(_re.findall(r'\$\("([A-Za-z0-9_-]+)"\)', page))
+            missing_ids |= refs - ids - {"gwToasts"}
+        check("audit: dashboard/auth JS API URLs all implemented",
+              all(u in known or u.startswith(dynamic) for u in urls),
+              str(sorted(urls)))
+        check("audit: dashboard/auth JS element ids all present",
+              not missing_ids, str(sorted(missing_ids)))
+        check("audit: dashboard esc() escapes quotes for attributes",
+              '&quot;' in P.DASHBOARD_JS and "&#39;" in P.DASHBOARD_JS)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def main() -> int:
     key1 = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBmfr3m9iWCf4pyhrJXRSyxabSjBDSk24NwB+/Pst+fF "
             "termius-calm-bird")
@@ -1908,9 +2153,70 @@ def main() -> int:
           and _penv2.get("VPS_NAME") == _payload2["name"]
           and _payload2.get("autoDeploy") == "yes"
           and "PUBLIC_HOSTNAME" not in _penv2, str(_penv2))
-
+    relay_checks()
+    audit_checks()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
+
+
+def relay_checks() -> None:
+    """FRP + playit stable relay: env parsing, preference, publish guard."""
+    import os as _os
+    saved = {k: _os.environ.get(k) for k in
+             ("FRP_SERVER_ADDR","FRP_SERVER_PORT","FRP_TOKEN","FRP_REMOTE_PORT",
+              "FRP_PUBLIC_HOST","FRP_ENABLED","PLAYIT_SECRET_KEY","PLAYIT_ADDRESS",
+              "PLAYIT_ENABLED","PINGGY_TOKEN")}
+    try:
+        for k in saved: _os.environ.pop(k, None)
+        C.clear_public_ssh()
+        check("relay: frp unconfigured by default", not C.frp_configured())
+        check("relay: playit unconfigured by default", not C.playit_configured())
+        _os.environ.update({"FRP_SERVER_ADDR":"ssh.commandor.my.id","FRP_TOKEN":"test-token-123456",
+                            "FRP_REMOTE_PORT":"22022","FRP_PUBLIC_HOST":"ssh.commandor.my.id"})
+        cfg = C.frp_config()
+        check("relay: frp configured + no token in status",
+              cfg["configured"] and cfg["remote_port"] == 22022
+              and "test-token" not in str(C.frp_status()))
+        _os.environ["FRP_REMOTE_PORT"] = "99999"
+        check("relay: frp bad remote port rejected", not C.frp_configured())
+        _os.environ["FRP_REMOTE_PORT"] = "22022"
+        _os.environ.update({"PLAYIT_SECRET_KEY":"playit-secret-123",
+                            "PLAYIT_ADDRESS":"name.gl.at.ply.gg:12345"})
+        check("relay: playit configured + address parsed",
+              C.playit_configured() and C.playit_address()["port"] == 12345)
+        _os.environ["PLAYIT_ADDRESS"] = "no-port-here"
+        check("relay: playit bad address rejected", not C.playit_configured())
+        _os.environ["PLAYIT_ADDRESS"] = "name.gl.at.ply.gg:12345"
+        # Preference: pinggy publishes, playit overwrites, frp overwrites,
+        # lower providers cannot steal back.
+        C.write_public_ssh("free.pinggy.link", 1111, "pinggy")
+        C.write_public_ssh("name.gl.at.ply.gg", 12345, "playit")
+        check("relay: playit beats pinggy", C.public_ssh_address()["provider"] == "playit")
+        C.write_public_ssh("free.pinggy.link", 2222, "pinggy")
+        check("relay: pinggy cannot steal playit", C.public_ssh_address()["provider"] == "playit")
+        C.write_public_ssh("ssh.commandor.my.id", 22022, "frp")
+        C.write_public_ssh("name.gl.at.ply.gg", 12345, "playit")
+        check("relay: frp beats playit", C.public_ssh_address()["provider"] == "frp")
+        info = C.connect_info("alice")
+        check("relay: connect_info stable frp note",
+              info["termius"]["provider"] == "frp" and "Stable" in info["termius"]["note"]
+              and info["ssh"] == "ssh -p 22022 alice@ssh.commandor.my.id")
+        check("relay: provider-aware clear",
+              C.clear_public_ssh("pinggy") is False
+              and C.public_ssh_address()["provider"] == "frp"
+              and C.clear_public_ssh("frp") is True)
+        check("relay: frp log ready only on proxy success",
+              C.frp_log_event("start proxy success") == "ready"
+              and C.frp_log_event("login to server success") == "login")
+        check("relay: tailscale hints actionable",
+              "REUSABLE" in C.tailscale_error_hint("invalid authkey")
+              and "funnel" in C.tailscale_error_hint("funnel not enabled https").lower())
+        check("relay: username newline rejected", not C.valid_username("alice\n"))
+    finally:
+        for k, v in saved.items():
+            if v is None: _os.environ.pop(k, None)
+            else: _os.environ[k] = v
+        C.clear_public_ssh()
 
 
 if __name__ == "__main__":

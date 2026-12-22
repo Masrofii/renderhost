@@ -345,6 +345,48 @@ A self-contained SSH gateway deployed as a Render Docker web service:
    `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net` (Tailscale app,
    same tailnet), then cloudflared (see connect card).
 
+## Stable SSH address (same host:port forever)
+
+Preference order: **FRP (own relay VPS) > playit.gg static > Pinggy
+token > free Pinggy (rotates)**. Free relay addresses always change;
+a forever address needs one of these:
+
+### Option A — playit.gg (free static)
+1. Create account at playit.gg, then **Agents → New Docker Agent**
+   (https://playit.gg/account/agents/new-docker), copy the secret key.
+2. Render → gateway → Environment: `PLAYIT_SECRET_KEY=<secret>`
+   (never paste it in chat), redeploy — agent comes online.
+3. playit dashboard → **Tunnels → Add Tunnel**: type **TCP**,
+   agent = yours, local address `127.0.0.1`, local port `22`.
+   Playit assigns a static address like `name.gl.at.ply.gg:12345`.
+4. Render env: `PLAYIT_ADDRESS=name.gl.at.ply.gg:12345`, redeploy.
+   Termius host/port now stay the same while the tunnel exists.
+
+### Option B — FRP relay on your own root VPS (full control)
+See `deploy/relay/README.md`: one-command `install.sh` on the VPS,
+DNS A `ssh.commandor.my.id` → relay IP (DNS-only/grey cloud, open
+TCP 7000 + remote port), then Render env `FRP_SERVER_ADDR`,
+`FRP_SERVER_PORT=7000`, `FRP_TOKEN`, `FRP_REMOTE_PORT=22022`,
+`FRP_PUBLIC_HOST=ssh.commandor.my.id`. Each extra instance needs
+its own `FRP_REMOTE_PORT`.
+
+### Option C — Tailscale (private, fixed name; Funnel caveat)
+1. Tailscale admin → **Settings → Keys**: create auth key with
+   **Reusable ON, Ephemeral OFF** (one-time keys get consumed and
+   the node dies on redeploy), tag e.g. `tag:gateway`.
+2. Render env: `TS_AUTH_KEY=<key>` (never in chat). State persists
+   on the disk, node name stays `ssh-commandor.<tailnet>.ts.net`.
+3. Admin → **DNS**: enable MagicDNS + HTTPS certificates.
+4. Admin → **Access controls** policy file, add funnel attribute:
+   `"nodeAttrs": [{"target": ["tag:gateway"], "attr": ["funnel"]}]`
+   (or target your user), and approve the machine if prompted.
+5. Tailnet connect (Tailscale app, same tailnet):
+   `ssh -p 2222 <user>@ssh-commandor.<tailnet>.ts.net` — fixed.
+   Funnel TCP 443 is configured too, but its public ingress is
+   TLS/SNI-routed, so plain SSH from Termius may be refused;
+   health reports funnel configured, not plain-SSH verified.
+   For public Termius without Tailscale app use playit/FRP above.
+
 ## Owner ops (`/admin`, owner login or `X-Admin-Token`)
 
 - **Create user**: *Create panel user* — username, set or generated

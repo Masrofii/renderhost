@@ -274,7 +274,7 @@ def ensure_layout() -> None:
 
 # --------------------------------------------------------------------------- users
 def valid_username(name) -> bool:
-    return (isinstance(name, str) and bool(USERNAME_RE.match(name))
+    return (isinstance(name, str) and bool(USERNAME_RE.fullmatch(name))
             and name not in RESERVED_USERS)
 
 
@@ -847,14 +847,22 @@ def termius_steps(connect: dict | None, username: str = "user") -> list[str]:
     host, port = term.get("host"), term.get("port")
     if host and isinstance(port, int) and not isinstance(port, bool) \
             and 1 <= port <= 65535:
+        if str(term.get("provider") or "") == "frp":
+            note = ("  Note: stable FRP relay address — fixed host/port, "
+                    "save it in Termius; it does not change on reconnect.")
+        elif str(term.get("provider") or "") == "pinggy" and pinggy_token():
+            note = ("  Note: Pinggy token endpoint (persistent-ish); if it "
+                    "ever stops, copy the current values from the panel.")
+        else:
+            note = ("  Note: the free relay host/port can change on "
+                    "reconnect; copy the current values from the panel.")
         return [
             "Termius: New Host, then set:",
             f"  Host: {host}",
             f"  Port: {port}",
             f"  Username: {user}",
             "  Auth: SSH password or key, then Connect",
-            "  Note: the free relay host/port can change on reconnect; "
-            "copy the current values from the panel.",
+            note,
         ]
     return [
         "Termius: public endpoint starting… refresh the panel in a few "
@@ -1772,6 +1780,20 @@ def tailscale_hostname() -> str:
     return "ssh-commandor"
 
 
+def tailscale_error_hint(text: str) -> str:
+    """Honest, actionable hint for a tailscale up/serve/funnel failure."""
+    low = str(text or "").lower()
+    if any(k in low for k in ("authkey", "auth key", "unauthorized", "invalid key", "expired")):
+        return ("auth key rejected/consumed/expired: create a REUSABLE auth key "
+                "(Tailscale admin > Settings > Keys, Reusable + Ephemeral off, "
+                "tag the node) and set TS_AUTH_KEY in Render env only")
+    if "funnel" in low and any(k in low for k in ("not enabled", "denied", "permission", "attribute", "https")):
+        return ("Funnel not allowed yet: enable MagicDNS + HTTPS certificates "
+                "and add the funnel node attribute in the tailnet policy file")
+    if "approval" in low or "pending" in low:
+        return "node needs approval in the Tailscale admin console (Machines)"
+    return "check TS_AUTH_KEY (reusable), MagicDNS/HTTPS, funnel policy attribute, node approval"
+
 def tailscale_configured() -> bool:
     """Either env name counts; TS_AUTH_KEY wins (see tailscale_auth_key)."""
     return bool(tailscale_auth_key())
@@ -1837,23 +1859,242 @@ def tailscale_address() -> dict:
     return {}
 
 
+# --------------------------------------------------------------------------- FRP relay
+# Stable public SSH address via the owner's own relay VPS running frps
+# (see deploy/relay/): frpc in this container dials OUT to frps and asks
+# for one fixed remotePort -> sshd 127.0.0.1:22, so the Termius
+# host:port never changes. Preference order for the published endpoint:
+#   1. FRP (fixed forever, while the relay VPS + DNS stay put)
+#   2. Pinggy with PINGGY_TOKEN (persistent-ish, paid)
+#   3. free Pinggy (host/port rotates on reconnect)
+# FRP is opt-in: it only runs when FRP_SERVER_ADDR + FRP_TOKEN +
+# FRP_REMOTE_PORT are all set and valid (frp_configured()). The token
+# lives in env + the generated state/frpc.toml (0600) and is never
+# logged, returned by status, or put in argv.
+FRP_DEFAULT_SERVER_PORT = 7000
+_FRP_ENV_NAMES = ("FRP_SERVER_ADDR", "FRP_SERVER_PORT", "FRP_TOKEN",
+                  "FRP_REMOTE_PORT", "FRP_PUBLIC_HOST", "FRP_ENABLED")
+
+
+def _frp_env(env: dict | None) -> dict:
+    return os.environ if env is None else env
+
+
+def _valid_relay_host(value) -> str:
+    """Hostname or IP literal for a relay address; '' when invalid."""
+    raw = str(value or "").strip().rstrip(".")
+    if not raw or "://" in raw or "/" in raw or "@" in raw \
+            or any(c.isspace() for c in raw):
+        return ""
+    try:
+        return str(ipaddress.ip_address(raw.strip("[]")))
+    except ValueError:
+        pass
+    return _clean_hostname(raw)
+
+
+def _frp_port(raw, default: int | None) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    try:
+        port = int(text)
+    except ValueError:
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def frp_enabled(env: dict | None = None) -> bool:
+    """FRP switch: on unless FRP_ENABLED=0/false/no/off. Being enabled
+    is not enough to run — see frp_configured() (addr+token+remote)."""
+    return str(_frp_env(env).get("FRP_ENABLED", "")).strip().lower() \
+        not in ("0", "false", "no", "off")
+
+
+def frp_token(env: dict | None = None) -> str:
+    """The shared frps/frpc auth token. Internal use only (config file
+    + log masking); never log or return this from any API/status."""
+    return str(_frp_env(env).get("FRP_TOKEN", "")).strip()
+
+
+def frp_config(env: dict | None = None) -> dict:
+    """Validated FRP settings WITHOUT the token value (safe to log/show).
+
+    {enabled, configured, any_set, server_addr, server_port,
+     remote_port, public_host, token_present, errors[]}
+    configured = enabled and every required value valid. errors name
+    the offending env var, never its value."""
+    env = _frp_env(env)
+    errors: list[str] = []
+    enabled = frp_enabled(env)
+    any_set = any(str(env.get(name, "")).strip() for name in _FRP_ENV_NAMES)
+    server_addr = _valid_relay_host(env.get("FRP_SERVER_ADDR"))
+    if str(env.get("FRP_SERVER_ADDR", "")).strip() and not server_addr:
+        errors.append("FRP_SERVER_ADDR is not a valid hostname or IP")
+    server_port = _frp_port(env.get("FRP_SERVER_PORT"), FRP_DEFAULT_SERVER_PORT)
+    if server_port is None:
+        errors.append("FRP_SERVER_PORT must be a port number 1-65535")
+        server_port = FRP_DEFAULT_SERVER_PORT
+    remote_port = _frp_port(env.get("FRP_REMOTE_PORT"), None)
+    if str(env.get("FRP_REMOTE_PORT", "")).strip() and remote_port is None:
+        errors.append("FRP_REMOTE_PORT must be a port number 1-65535")
+    token = frp_token(env)
+    if token and (len(token) < 8 or any(ord(c) < 33 or ord(c) == 127
+                                        for c in token)):
+        errors.append("FRP_TOKEN must be at least 8 chars, no spaces")
+    public_host = _valid_relay_host(env.get("FRP_PUBLIC_HOST"))
+    if str(env.get("FRP_PUBLIC_HOST", "")).strip() and not public_host:
+        errors.append("FRP_PUBLIC_HOST is not a valid hostname or IP")
+    if not public_host:
+        public_host = server_addr
+    configured = bool(enabled and server_addr and remote_port
+                      and token and not errors)
+    return {
+        "enabled": enabled,
+        "configured": configured,
+        "any_set": any_set,
+        "server_addr": server_addr or None,
+        "server_port": server_port,
+        "remote_port": remote_port,
+        "public_host": public_host or None,
+        "token_present": bool(token),
+        "errors": errors,
+    }
+
+
+def frp_configured(env: dict | None = None) -> bool:
+    """True when frpc should run: enabled + valid addr/token/remote."""
+    return frp_config(env)["configured"]
+
+
+def frp_public_host(env: dict | None = None) -> str:
+    """Host customers put in Termius: FRP_PUBLIC_HOST (e.g. the DNS name
+    ssh.commandor.my.id pointing at the relay) or the server address."""
+    return frp_config(env)["public_host"] or ""
+
+
+def frpc_config_path() -> str:
+    return os.path.join(state_dir(), "frpc.toml")
+
+
+def _toml_string(value: str) -> str:
+    # JSON string syntax is valid TOML basic-string syntax for the
+    # values we emit (hostnames, IPs, tokens without control chars).
+    return json.dumps(str(value), ensure_ascii=True)
+
+
+def write_frp_client_config(path: str | None = None,
+                            env: dict | None = None) -> str:
+    """Write state/frpc.toml (0600, atomic) from the FRP env.
+
+    Raises ValueError (env-var names only, never values) when FRP is
+    not configured. The token is written only into this file; callers
+    must never log the file contents."""
+    cfg = frp_config(env)
+    if not cfg["configured"]:
+        missing = [name for name, ok in (
+            ("FRP_SERVER_ADDR", cfg["server_addr"]),
+            ("FRP_TOKEN", cfg["token_present"]),
+            ("FRP_REMOTE_PORT", cfg["remote_port"]),
+        ) if not ok]
+        detail = "; ".join(cfg["errors"]
+                           + ([f"missing {', '.join(missing)}"] if missing else [])
+                           + ([] if cfg["enabled"] else ["FRP_ENABLED=0"]))
+        raise ValueError(f"FRP relay not configured ({detail})")
+    text = "\n".join([
+        "# Generated by gateway.py from FRP_* env - do not edit, do not share.",
+        f"serverAddr = {_toml_string(cfg['server_addr'])}",
+        f"serverPort = {cfg['server_port']}",
+        'auth.method = "token"',
+        f"auth.token = {_toml_string(frp_token(env))}",
+        # Exit on login failure so the supervisor restarts with backoff
+        # instead of frpc retrying in a tight, unobserved loop.
+        "loginFailExit = true",
+        "",
+        "[[proxies]]",
+        'name = "ssh"',
+        'type = "tcp"',
+        'localIP = "127.0.0.1"',
+        "localPort = 22",
+        f"remotePort = {cfg['remote_port']}",
+        "",
+    ])
+    path = path or frpc_config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp." + str(os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def frp_log_event(text: str) -> str | None:
+    """Classify an frpc log line: 'ready' (proxy started, publish the
+    endpoint), 'login' (logged in, proxy not confirmed yet), 'error',
+    or None. Only 'ready' may publish: login alone does not prove the
+    fixed remote port was actually bound for us."""
+    low = _ANSI_RE.sub("", str(text or "")).lower()
+    if "start proxy success" in low or "proxy added" in low \
+            and "success" in low:
+        return "ready"
+    if "login to server success" in low:
+        return "login"
+    if ("login to server failed" in low or "start proxy error" in low
+            or "proxy error" in low or "[e]" in low):
+        return "error"
+    return None
+
+
+def frp_status(env: dict | None = None) -> dict:
+    """Token-free FRP status for /api/status relay.frp + offline status.
+    `address` is set only when the FRP endpoint is the published one."""
+    cfg = frp_config(env)
+    pub = public_ssh_address()
+    published = pub if pub.get("provider") == "frp" else {}
+    return {
+        "enabled": cfg["enabled"],
+        "configured": cfg["configured"],
+        "provider": "frp",
+        "server_addr": cfg["server_addr"],
+        "server_port": cfg["server_port"],
+        "remote_port": cfg["remote_port"],
+        "public_host": cfg["public_host"],
+        "address": (f"{published['host']}:{published['port']}"
+                    if published else None),
+        "errors": cfg["errors"],
+    }
+
+
 def public_ssh_path() -> str:
     return os.path.join(state_dir(), "public_ssh.json")
 
 
 def public_ssh_address() -> dict:
-    """Public raw-TCP SSH endpoint from the Pinggy relay
-    (state/public_ssh.json: {host, port, provider, updated_at}). {} until
-    the relay has an address. This is the plain-SSH Termius endpoint:
-    Funnel's public side is TLS/SNI-routed and its ts.net name does not
-    resolve publicly, so plain SSH cannot use it directly."""
+    """Published public raw-TCP SSH endpoint (state/public_ssh.json:
+    {host, port, provider, updated_at}), provider 'frp' (stable, wins)
+    or 'pinggy' (fallback). {} until a relay has published one. This is
+    the plain-SSH Termius endpoint: Funnel's public side is
+    TLS/SNI-routed and its ts.net name does not resolve publicly, so
+    plain SSH cannot use it directly."""
     doc = read_json(public_ssh_path(), {}) or {}
     host = str(doc.get("host") or "").strip()
     try:
         port = int(doc.get("port") or 0)
     except (TypeError, ValueError):
         port = 0
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", host or "") or not (1 <= port <= 65535):
+    if not _valid_relay_host(host) or not (1 <= port <= 65535):
         return {}
     return {"host": host, "port": port,
             "provider": str(doc.get("provider") or "pinggy"),
@@ -1861,24 +2102,116 @@ def public_ssh_address() -> dict:
 
 
 def write_public_ssh(host: str, port: int, provider: str = "pinggy") -> dict:
-    """Atomically publish the relay endpoint connect_info() reads."""
+    """Atomically publish the relay endpoint connect_info() reads.
+
+    Provider priority: a published FRP endpoint is never overwritten by
+    Pinggy (the fallback must not steal the stable address); FRP may
+    overwrite Pinggy. Returns the endpoint that is actually published
+    after the call, so a refused Pinggy publish returns the FRP doc."""
+    provider = str(provider or "pinggy").strip().lower() or "pinggy"
     doc = {"host": str(host).strip().rstrip("."), "port": int(port),
-           "provider": provider or "pinggy", "updated_at": iso_time()}
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", doc["host"]) \
+           "provider": provider, "updated_at": iso_time()}
+    if not _valid_relay_host(doc["host"]) \
             or not (1 <= doc["port"] <= 65535):
         raise ValueError(f"invalid public ssh endpoint {host!r}:{port!r}")
+    current = public_ssh_address()
+    rank = {"frp": 3, "playit": 2, "pinggy": 1}
+    if rank.get(str(current.get("provider") or ""), 0) > rank.get(provider, 0):
+        return current
     atomic_write_json(public_ssh_path(), doc, mode=0o644)
     return doc
 
 
-def clear_public_ssh() -> None:
-    """Drop a stale relay endpoint (relay disconnected/restarting) so the
-    UI never shows a dead host:port as if it worked."""
+def clear_public_ssh(provider: str | None = None) -> bool:
+    """Drop a stale relay endpoint (relay disconnected/restarting) so
+    the UI never shows a dead host:port as if it worked.
+
+    Provider-aware: clear_public_ssh('pinggy') only removes a Pinggy
+    endpoint and never the FRP one, and vice versa. provider=None
+    clears whatever is published (back-compat). Returns True when a
+    file was removed."""
+    if provider is not None:
+        current = public_ssh_address()
+        want = str(provider).strip().lower()
+        if not current or str(current.get("provider") or "pinggy") != want:
+            return False
     try:
         os.unlink(public_ssh_path())
+        return True
     except OSError:
-        pass
+        return False
 
+
+# --------------------------------------------------------------------------- playit relay
+# Free static address via playit.gg: agent dials out, user creates a TCP
+# tunnel in playit dashboard to 127.0.0.1:22 and sets PLAYIT_ADDRESS to
+# the static host:port playit assigns. Preference: FRP > playit >
+# Pinggy token > free Pinggy. Secret only in env, passed to agent via
+# SECRET_KEY env (never argv/logs/status).
+def playit_secret(env: dict | None = None) -> str:
+    env = os.environ if env is None else env
+    return str(env.get("PLAYIT_SECRET_KEY", "")).strip()
+
+def playit_enabled(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    return str(env.get("PLAYIT_ENABLED", "")).strip().lower() not in ("0", "false", "no", "off")
+
+def playit_address(env: dict | None = None) -> dict:
+    """Parse PLAYIT_ADDRESS host:port (static address from dashboard)."""
+    env = os.environ if env is None else env
+    raw = str(env.get("PLAYIT_ADDRESS", "")).strip()
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    raw = raw.strip().rstrip("/")
+    if raw.startswith("[") and "]:" in raw:
+        host, _, port_s = raw[1:].partition("]:")
+    else:
+        host, _, port_s = raw.rpartition(":")
+    host = _valid_relay_host(host)
+    try:
+        port = int(port_s)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not (1 <= port <= 65535):
+        return {}
+    return {"host": host, "port": port, "provider": "playit"}
+
+def playit_config(env: dict | None = None) -> dict:
+    env = os.environ if env is None else env
+    errors = []
+    addr = playit_address(env)
+    if str(env.get("PLAYIT_ADDRESS", "")).strip() and not addr:
+        errors.append("PLAYIT_ADDRESS must be host:port from the playit dashboard")
+    secret = playit_secret(env)
+    if secret and (len(secret) < 8 or any(ord(c) < 33 or ord(c) == 127 for c in secret)):
+        errors.append("PLAYIT_SECRET_KEY looks invalid")
+    configured = bool(playit_enabled(env) and secret and addr and not errors)
+    return {"enabled": playit_enabled(env), "configured": configured,
+            "secret_present": bool(secret), "address": addr or None,
+            "errors": errors}
+
+def playit_configured(env: dict | None = None) -> bool:
+    return playit_config(env)["configured"]
+
+def playit_status(env: dict | None = None) -> dict:
+    cfg = playit_config(env)
+    pub = public_ssh_address()
+    published = pub if pub.get("provider") == "playit" else {}
+    return {"enabled": cfg["enabled"], "configured": cfg["configured"],
+            "provider": "playit",
+            "address": (f"{published['host']}:{published['port']}" if published
+                        else (f"{cfg['address']['host']}:{cfg['address']['port']}"
+                              if cfg["address"] else None)),
+            "errors": cfg["errors"]}
+
+def playit_log_event(text: str) -> str | None:
+    low = _ANSI_RE.sub("", str(text or "")).lower() if "_ANSI_RE" in globals() else str(text or "").lower()
+    if any(k in low for k in ("tunnel running", "agent online", "connected to playit",
+                              "tunnels are ready", "playit agent started", "registered")):
+        return "ready"
+    if any(k in low for k in ("invalid secret", "authentication failed", "failed to connect")):
+        return "error"
+    return None
 
 def pinggy_enabled() -> bool:
     """Public TCP relay is on by default; PINGGY_ENABLED=0 disables it."""
@@ -1937,9 +2270,11 @@ def parse_pinggy_address(text: str) -> dict | None:
 
 
 def connect_info(username: str = "user") -> dict:
-    """Ordered connect instructions: Termius first via the public TCP
-    relay (Pinggy) when it has an address — a real public host:port,
-    no Tailscale/cloudflared app on the client. Until then the Termius
+    """Ordered connect instructions: Termius first via the published
+    public TCP relay endpoint — FRP stable address when configured and
+    logged in, else Pinggy token, else free Pinggy — a real public
+    host:port, no Tailscale/cloudflared app on the client. Until a
+    relay publishes, the Termius
     slot honestly says the public endpoint is starting; the ts.net
     Funnel name is NOT shown as working (it does not resolve publicly
     and Funnel ingress is TLS/SNI-routed). Then tailnet :2222 (needs
@@ -1954,24 +2289,59 @@ def connect_info(username: str = "user") -> dict:
     node = ts.get("address") or f"{tailscale_hostname()}.<your-tailnet>.ts.net"
     funnel_port = int(ts.get("port") or tailscale_funnel_port())
     pub = public_ssh_address()
+    frp = frp_config()
     if pub:
-        note = ("Free relay address can change when it reconnects — "
-                "always copy the current host/port from here."
-                if not pinggy_token() else
-                "Public relay endpoint (Pinggy token).")
+        # Preference was decided at publish time (FRP > Pinggy token >
+        # free Pinggy); here we only label honestly what is live.
+        provider = str(pub.get("provider") or "pinggy")
+        if provider == "frp":
+            note = ("Stable relay address (your FRP relay) — fixed "
+                    "host/port, save it in Termius; it does not change "
+                    "on reconnect.")
+        elif provider == "playit":
+            note = ("Static playit.gg address — save it in Termius; "
+                    "it stays the same while the tunnel exists.")
+        elif pinggy_token():
+            note = ("Public relay endpoint (Pinggy token, "
+                    "persistent-ish; re-copy from here if it stops).")
+        else:
+            note = ("Free relay address can change when it reconnects — "
+                    "always copy the current host/port from here.")
         termius = {"host": pub["host"], "port": int(pub["port"]),
                    "username": user, "auth": "SSH password or key",
-                   "via": "public-tcp-relay", "status": "ready",
-                   "note": note}
-        ssh_cmd = f"ssh -p {pub['port']} {user}@{pub['host']}"
+                   "via": "public-tcp-relay", "provider": provider,
+                   "status": "ready", "note": note}
+        ssh_host = f"[{pub['host']}]" if ":" in pub["host"] else pub["host"]
+        ssh_cmd = f"ssh -p {pub['port']} {user}@{ssh_host}"
     else:
-        note = ("public endpoint starting… (Pinggy relay connecting; "
-                "refresh in a few seconds)" if pinggy_enabled() else
-                "public endpoint disabled (PINGGY_ENABLED=0)"
-                + ("" if ident["is_child"] else
-                   "; use the tailnet or cloudflared fallback below"))
+        # Nothing published yet: status stays 'starting', never 'ready'
+        # on config alone — FRP must log in + start its proxy first.
+        if playit_configured():
+            note = ("public endpoint starting… (playit agent connecting; "
+                    "refresh in a few seconds)")
+            if pinggy_enabled():
+                note += " Pinggy fallback also starting."
+        elif frp["configured"]:
+            note = ("public endpoint starting… (FRP relay connecting to "
+                    f"{frp['public_host']}:{frp['remote_port']}; refresh "
+                    "in a few seconds)")
+            if pinggy_enabled():
+                note += " Pinggy fallback also starting."
+        elif frp["any_set"] and frp["errors"]:
+            note = ("FRP relay misconfigured: " + "; ".join(frp["errors"])
+                    + (". Pinggy fallback starting…" if pinggy_enabled()
+                       else "."))
+        elif pinggy_enabled():
+            note = ("public endpoint starting… (Pinggy relay connecting; "
+                    "refresh in a few seconds)")
+        else:
+            note = ("public endpoint disabled (PINGGY_ENABLED=0, no FRP "
+                    "relay configured)"
+                    + ("" if ident["is_child"] else
+                       "; use the tailnet or cloudflared fallback below"))
         termius = {"host": None, "port": None, "username": user,
                    "auth": "SSH password or key", "via": "starting",
+                   "provider": "frp" if frp["configured"] else ("playit" if playit_configured() else "pinggy"),
                    "status": "starting", "note": note}
         ssh_cmd = ""
     # A child has no Cloudflare tunnel / tailnet of its own unless the
@@ -2085,6 +2455,7 @@ def collect_status_offline(username: str | None = None) -> dict:
         "resources": resources,
         "users": user_stats,
         "relay": {"tsnet": tsnet_address(), "tailscale": tailscale_address(),
+                  "frp": frp_status(), "playit": playit_status(),
                   "public_ssh": public_ssh_address(), "connect": connect},
         "health": health,
         "health_summary": summary,

@@ -75,6 +75,31 @@ RUN mkdir -p /data /run/sshd /usr/local/bin \
     && chmod 755 /usr/local/bin/cloudflared /usr/local/bin/tailscale \
         /usr/local/bin/tailscaled /usr/local/lib/libnoaudit.so
 
+
+# frpc: stable SSH relay client (owner's own frps VPS, see deploy/relay/).
+# Pinned + sha256-verified; opt-in at runtime via FRP_* env.
+ARG FRP_VERSION=0.72.1
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) frp_arch=amd64; frp_sha=2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394 ;; \
+         arm64) frp_arch=arm64; frp_sha=3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d ;; \
+         *) echo "unsupported arch $arch for frpc" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL -o /tmp/frp.tar.gz "https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_linux_${frp_arch}.tar.gz" \
+    && echo "${frp_sha}  /tmp/frp.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/frp.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/frp_${FRP_VERSION}_linux_${frp_arch}/frpc" /usr/local/bin/frpc \
+    && rm -rf /tmp/frp.tar.gz "/tmp/frp_${FRP_VERSION}_linux_${frp_arch}" \
+    && /usr/local/bin/frpc --version
+
+# playit agent: free static SSH address (opt-in PLAYIT_SECRET_KEY +
+# PLAYIT_ADDRESS, see README). Pinned release binary.
+ARG PLAYIT_VERSION=2.1.1
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in amd64) pa=amd64 ;; arm64) pa=aarch64 ;; *) echo "unsupported arch $arch for playit" >&2; exit 1 ;; esac \
+    && curl -fsSL -o /usr/local/bin/playit "https://github.com/playit-cloud/playit-agent/releases/download/v${PLAYIT_VERSION}/playit-linux-${pa}" \
+    && chmod 755 /usr/local/bin/playit
+
 COPY gwcommon.py gwui.py gwweb.py gateway.py gwshell.py gwpanel.py gwrender.py gwmonitor.py /usr/local/bin/
 COPY gw-neofetch /usr/local/bin/gw-neofetch
 COPY gw-shell /usr/local/bin/gw-shell
