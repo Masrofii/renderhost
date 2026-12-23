@@ -1351,7 +1351,8 @@ class Panel:
             "termius": ({"host": endpoint.get("host"),
                          "port": endpoint.get("port"),
                          "username": order.get("ssh_username"),
-                         "auth": "SSH password or key"}
+                         "auth": "SSH password or key",
+                         "provider": endpoint.get("provider") or "pinggy"}
                         if endpoint.get("host") else None),
             "password_login": bool(order.get("password_hash")),
             "has_pubkey": bool(order.get("pubkeys")),
@@ -1360,6 +1361,13 @@ class Panel:
             "note": order.get("note") or None,
             "expires_at": order.get("expires_at"),
             "error": order.get("error") or None,
+            "relay_note": ("Fixed Railway address active for this VPS."
+                           if (endpoint.get("provider") == "railway") else
+                           "Address above is Pinggy and can rotate. For a "
+                           "fixed address, create a separate Railway relay "
+                           "service/port for THIS VPS only and set its own "
+                           "RELAY_ADDR + RELAY_TOKEN on this child service "
+                           "in Render (never reuse the main gateway port)."),
             "payment_info": payment_info()
                             if order.get("status") == "pending_payment" else "",
         }
@@ -1573,7 +1581,7 @@ class Panel:
                 details = svc.get("serviceDetails") or {}
                 if details.get("url"):
                     order["service_url"] = details["url"]
-                if svc.get("suspended") or details.get("suspended"):
+                if R.service_is_suspended(svc):
                     order["status"] = "suspended"
                 elif order.get("status") == "suspended":
                     order["status"] = "provisioning"
@@ -2485,7 +2493,8 @@ function renderVps(){
       html+="<div class='sub'><b>Termius easy connect</b> — no apps:</div><pre>Host: "+esc(o.termius.host)+
         "\nPort: "+esc(o.termius.port)+"\nUsername: "+esc(o.termius.username)+
         "\nAuth: SSH password or key\n\nssh -p "+esc(o.termius.port)+" "+esc(o.termius.username)+"@"+esc(o.termius.host)+"</pre>"+
-        "<button class='btn pr' onclick=\"copyOrderConn('"+esc(o.id)+"',this)\">Copy all connection details</button>";
+        "<button class='btn pr' onclick=\"copyOrderConn('"+esc(o.id)+"',this)\">Copy all connection details</button>"+
+        (o.relay_note?"<div class='sub'>"+esc(o.relay_note)+"</div>":"");
     }else if(o.status==="pending_payment"){
       html+="<div class='sub'>Waiting for payment confirmation. "+esc(o.payment_info||"Pay the owner, then your VPS is provisioned.")+"</div>";
     }else if(o.status==="awaiting_setup"){

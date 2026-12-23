@@ -1403,7 +1403,7 @@ def main() -> int:
             if method == "GET" and "/deploys" in url:
                 return 200, json.dumps([{"deploy": {"status": "live"}}]).encode()
             if method == "GET" and "/v1/services/" in url:
-                return 200, json.dumps({"id": "srv-test123", "suspended": False,
+                return 200, json.dumps({"id": "srv-test123", "suspended": "not_suspended",
                     "serviceDetails": {"url": "https://vps-buyer1-abc.onrender.com"}}).encode()
             return 200, b"{}"
 
@@ -1470,7 +1470,14 @@ def main() -> int:
           code == 200 and obj["order"]["status"] == "live"
           and obj["order"]["termius"]["host"] == "abc123.a.free.pinggy.link"
           and obj["order"]["termius"]["port"] == 45678
-          and obj["order"]["termius"]["username"] == "buyer1", f"{obj}")
+          and obj["order"]["termius"]["username"] == "buyer1"
+          and obj["order"]["termius"]["provider"] == "pinggy"
+          and "separate Railway relay" in obj["order"]["relay_note"], f"{obj}")
+    check("vps: Render suspended string parsing",
+          R.service_is_suspended({"suspended": "not_suspended"}) is False
+          and R.service_is_suspended({"suspended": "suspended"}) is True
+          and R.service_is_suspended({"suspended": True}) is True
+          and R.service_is_suspended({"suspended": False}) is False)
     check("vps: other customer cannot refresh order",
           vps_panel.refresh_vps_order("alice", order["id"])[0] == 404)
     admin_orders = vps_panel.admin_vps_orders()

@@ -438,8 +438,24 @@ def _valid_endpoint(host, port, provider) -> dict:
     return {"host": host, "port": port, "provider": provider or "pinggy"}
 
 
+def service_is_suspended(service: dict) -> bool:
+    """Render API: suspended is "suspended"/"not_suspended" string
+    (truthy either way!) or bool in older shapes. Only explicit
+    suspended counts; "not_suspended" must never mark an order."""
+    if not isinstance(service, dict):
+        return False
+    details = service.get("serviceDetails") or {}
+    for value in (service.get("suspended"), details.get("suspended")
+                  if isinstance(details, dict) else None):
+        if value is True or (isinstance(value, str)
+                             and value.strip().lower() == "suspended"):
+            return True
+    return False
+
+
 def child_termius_endpoint(child_status: dict) -> dict:
-    """Pull the child's Pinggy Termius endpoint out of its /api/status."""
+    """Pull child's Termius endpoint (railway preferred by child
+    public_ssh ranking, else frp/playit/pinggy) from /api/status."""
     if not isinstance(child_status, dict):
         return {}
     relay = child_status.get("relay") or {}
@@ -455,7 +471,7 @@ def child_termius_endpoint(child_status: dict) -> dict:
     term = connect.get("termius") or {} if isinstance(connect, dict) else {}
     if isinstance(term, dict) and term.get("status") in (None, "ready"):
         return _valid_endpoint(term.get("host"), term.get("port"),
-                               term.get("via") or "pinggy")
+                               term.get("provider") or term.get("via") or "pinggy")
     return {}
 
 
@@ -521,6 +537,11 @@ def build_create_payload(order: dict, owner_usernames: str = "",
         {"key": "GATEWAY_USERS", "value": json.dumps(gateway_users)},
         {"key": "PANEL_REGISTRATION", "value": "off"},
         {"key": "PINGGY_ENABLED", "value": "1"},
+        # RELAY_ADDR/RELAY_TOKEN deliberately NOT copied from main:
+        # each child needs its OWN Railway relay service/port, else
+        # it would steal/conflict with main gateway fixed address.
+        # Owner sets child's own RELAY_ADDR+RELAY_TOKEN on child
+        # service in Render to get fixed address; until then Pinggy.
         {"key": "VPS_SINGLE_USER", "value": ssh_user},
         # Child identity is its OWN name, never the main panel's brand:
         # landing/MOTD/2FA issuer show the service name (plan separately
