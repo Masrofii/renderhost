@@ -34,6 +34,7 @@ import gwcommon as C
 import gwmonitor as M
 import gwui
 import gwrender as R
+import gwrailway as RW
 
 try:
     import resource
@@ -272,13 +273,14 @@ class Panel:
     gateway runtime's admin_user_upsert/admin_user_delete callables."""
 
     def __init__(self, ssh_upsert=None, ssh_delete=None, logger=None,
-                 render_client=None, child_transport=None):
+                 render_client=None, child_transport=None, railway_client=None):
         self.lock = threading.RLock()
         self.ssh_upsert = ssh_upsert
         self.ssh_delete = ssh_delete
         # Injectable for tests (fake transport); default builds from env.
         self.render_client = render_client
         self.child_transport = child_transport
+        self.railway_client = railway_client
         self.logger = logger or (lambda msg: None)
         self.procs: dict[str, subprocess.Popen] = {}
         self.log_handles: dict[str, object] = {}
@@ -1363,11 +1365,13 @@ class Panel:
             "error": order.get("error") or None,
             "relay_note": ("Fixed Railway address active for this VPS."
                            if (endpoint.get("provider") == "railway") else
-                           "Address above is Pinggy and can rotate. For a "
-                           "fixed address, create a separate Railway relay "
-                           "service/port for THIS VPS only and set its own "
-                           "RELAY_ADDR + RELAY_TOKEN on this child service "
-                           "in Render (never reuse the main gateway port)."),
+                           (order.get("relay_error") or
+                            "Address above is Pinggy and can rotate. " +
+                            (RW.SETUP_NOTE if not RW.configured() else
+                             "Fixed Railway address will be created "
+                             "automatically; tap Refresh status to retry."))),
+            "relay_provider": endpoint.get("provider") or "pinggy",
+            "railway_configured": RW.configured(),
             "payment_info": payment_info()
                             if order.get("status") == "pending_payment" else "",
         }
@@ -1377,6 +1381,50 @@ class Panel:
             out["disk_cost_usd"] = round(
                 int(order.get("disk_gb") or 0) * R.DISK_COST_PER_GB_USD, 2)
         return out
+
+    def _railway_client(self):
+        return self.railway_client or RW.RailwayClient()
+
+    def _ensure_railway_relay_locked(self, order: dict) -> None:
+        """Create/repair this VPS's own fixed Railway relay. Best-effort:
+        failure keeps Pinggy fallback + relay_error, Refresh retries.
+        relay_token stored only in panel.json (0600), never returned."""
+        if order.get("status") in ("deleted", "suspended", "pending_payment",
+                                   "awaiting_setup", "failed"):
+            return
+        if (order.get("termius") or {}).get("provider") == "railway" \
+                and order.get("relay_service_id"):
+            order["relay_error"] = None
+            return
+        if not order.get("render_service_id"):
+            return
+        if not RW.configured() and self.railway_client is None:
+            order["relay_error"] = ("Pinggy address can rotate. " + RW.SETUP_NOTE)
+            return
+        token = order.get("relay_token") or secrets.token_urlsafe(32)
+        order["relay_token"] = token
+        name = "ssh-relay-" + re.sub(r"[^a-z0-9]", "", str(order.get("id") or "").lower())[:12]
+        try:
+            relay = self._railway_client().ensure_relay(name, token)
+            client = self._render_client()
+            client.set_env_var(order["render_service_id"], "RELAY_ADDR",
+                               f"{relay['host']}:{relay['port']}")
+            client.set_env_var(order["render_service_id"], "RELAY_TOKEN", token)
+            try:
+                client.trigger_deploy(order["render_service_id"])
+            except R.RenderError:
+                pass  # env change itself triggers deploy on Render
+            order["relay_service_id"] = relay["service_id"]
+            order["termius"] = {"host": relay["host"], "port": relay["port"],
+                                "provider": "railway"}
+            order["relay_error"] = None
+            self.logger(f"VPS fixed relay ready order={order['id']} "
+                        f"host={relay['host']} port={relay['port']}")
+        except Exception as exc:
+            order["relay_error"] = ("Fixed address pending (Pinggy fallback "
+                "active, tap Refresh to retry): " +
+                RW.sanitize(str(exc), RW.config()["token"]))
+            self.logger(f"VPS relay pending order={order['id']} error={order['relay_error']}")
 
     def _provision_order_locked(self, data: dict, order: dict) -> tuple[int, dict]:
         """Create the Render service for an order. Caller holds the lock
@@ -1418,6 +1466,7 @@ class Panel:
         order["render_service_id"] = svc.get("id")
         order["service_url"] = details.get("url") or svc.get("url")
         order["status"] = "provisioning"  # deploy running; refresh -> live
+        self._ensure_railway_relay_locked(order)
         self.logger(f"VPS provisioning order={order['id']} user={order['user']} "
                     f"plan={order['plan']} service={order['render_service_id']}")
         return 201, {"ok": True, "order": self.public_vps_order(order)}
@@ -1597,12 +1646,17 @@ class Panel:
             except R.RenderError as exc:
                 order["error"] = R.sanitize_error(
                     str(exc), R.render_config()["api_key"])
+        self._ensure_railway_relay_locked(order)
         if order.get("service_url") and order.get("status") != "suspended":
             child = R.fetch_child_status(order["service_url"],
                                          transport=self.child_transport)
             endpoint = R.child_termius_endpoint(child)
-            if endpoint:
+            if endpoint and not ((order.get("termius") or {}).get("provider") == "railway"
+                                 and endpoint.get("provider") != "railway"):
                 order["termius"] = endpoint
+                order["status"] = "live"
+                order["error"] = None
+            elif endpoint:
                 order["status"] = "live"
                 order["error"] = None
 
@@ -1628,6 +1682,8 @@ class Panel:
                 "disk_choices_gb": list(R.DISK_CHOICES_GB),
                 "auto_provision": R.auto_provision(),
                 "render_configured": R.render_configured(),
+                "railway_configured": RW.configured(),
+                "railway_setup": "" if RW.configured() else RW.SETUP_NOTE,
                 "warning": ("Auto-provision is ON: every logged-in buy creates "
                             "a real paid Render service on your account "
                             "immediately (max 1 per customer). Set "
@@ -1695,10 +1751,18 @@ class Panel:
                         self._save(data)
                         return 502, {"ok": False, "error": err,
                                      "order": self.public_vps_order(order, admin=True)}
+                if action == "delete" and order.get("relay_service_id") \
+                        and (RW.configured() or self.railway_client is not None):
+                    try:
+                        self._railway_client().delete_service(order["relay_service_id"])
+                    except Exception:
+                        pass
                 order["status"] = {"suspend": "suspended", "resume": "provisioning",
                                    "delete": "deleted"}[action]
                 if action == "delete":
                     order["termius"] = None
+                    order["relay_service_id"] = None
+                    order["relay_token"] = None
                 order["error"] = None
                 self._save(data)
                 self.logger(f"VPS admin {action} order={order['id']} "

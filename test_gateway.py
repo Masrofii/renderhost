@@ -1472,12 +1472,63 @@ def main() -> int:
           and obj["order"]["termius"]["port"] == 45678
           and obj["order"]["termius"]["username"] == "buyer1"
           and obj["order"]["termius"]["provider"] == "pinggy"
-          and "separate Railway relay" in obj["order"]["relay_note"], f"{obj}")
+          and "RAILWAY_API_TOKEN" in obj["order"]["relay_note"], f"{obj}")
     check("vps: Render suspended string parsing",
           R.service_is_suspended({"suspended": "not_suspended"}) is False
           and R.service_is_suspended({"suspended": "suspended"}) is True
           and R.service_is_suspended({"suspended": True}) is True
           and R.service_is_suspended({"suspended": False}) is False)
+    # ---- Railway auto relay per VPS (fake GraphQL, no network) ----
+    import gwrailway as RW
+    class _FakeRailway:
+        def __init__(self, fail=False):
+            self.calls=[]; self.fail=fail; self.services=[]
+        def __call__(self, method, url, headers, body, timeout):
+            doc=json.loads(body); q=doc["query"]; v=doc.get("variables") or {}
+            self.calls.append({"q":q,"v":v,"auth":headers.get("Authorization")})
+            if self.fail:
+                return 200, json.dumps({"errors":[{"message":"boom rw_secret_token"}]}).encode()
+            if "project(id" in q:
+                return 200, json.dumps({"data":{"project":{"id":"proj1","name":"SSH Relay Tunnel",
+                    "environments":{"edges":[{"node":{"id":"env1","name":"production"}}]},
+                    "services":{"edges":[{"node":x} for x in self.services]}}}}).encode()
+            if "serviceCreate" in q:
+                svc={"id":"rwsvc1","name":v["input"]["name"]}; self.services.append(svc)
+                return 200, json.dumps({"data":{"serviceCreate":svc}}).encode()
+            if "tcpProxies" in q:
+                return 200, json.dumps({"data":{"tcpProxies":[]}}).encode()
+            if "tcpProxyCreate" in q:
+                return 200, json.dumps({"data":{"tcpProxyCreate":{"id":"px1","domain":"relay1.proxy.rlwy.net","proxyPort":19001,"applicationPort":7000}}}).encode()
+            return 200, json.dumps({"data":{}}).encode()
+    os.environ["RAILWAY_API_TOKEN"]="rw_secret_token"
+    os.environ["RAILWAY_PROJECT_ID"]="proj1"
+    fake_rw=_FakeRailway()
+    rw_panel=P.Panel(render_client=R.RenderClient(transport=fake), child_transport=fake,
+                     railway_client=RW.RailwayClient(transport=fake_rw))
+    rw_panel.register({"username":"buyer9","password":"buyerpass99"})
+    code,obj=rw_panel.buy_vps("buyer9",{"plan":"starter","disk_gb":5,"password":"Str0ng!Passw0rd"})
+    check("railway: buy auto-creates fixed relay + child env, token hidden",
+          code==201 and obj["order"]["termius"]["provider"]=="railway"
+          and obj["order"]["termius"]["host"]=="relay1.proxy.rlwy.net"
+          and obj["order"]["termius"]["port"]==19001
+          and "rw_secret_token" not in json.dumps(obj)
+          and "relay_token" not in json.dumps(obj)
+          and any("RELAY_ADDR" in c["url"] for c in fake.calls)
+          and any("RELAY_TOKEN" in c["url"] for c in fake.calls), f"{code} {obj}")
+    code,obj=rw_panel.refresh_vps_order("buyer9",obj["order"]["id"])
+    check("railway: refresh keeps fixed address over pinggy, idempotent",
+          obj["order"]["termius"]["provider"]=="railway"
+          and len([c for c in fake_rw.calls if "serviceCreate" in c["q"]])==1)
+    fail_rw=P.Panel(render_client=R.RenderClient(transport=fake), child_transport=fake,
+                    railway_client=RW.RailwayClient(transport=_FakeRailway(fail=True)))
+    fail_rw.register({"username":"buyer10","password":"buyerpass99"})
+    code,obj=fail_rw.buy_vps("buyer10",{"plan":"starter","disk_gb":5,"password":"Str0ng!Passw0rd"})
+    check("railway: failure keeps order + pinggy fallback note, token sanitized",
+          code==201 and "Refresh" in obj["order"]["relay_note"]
+          and "rw_secret_token" not in json.dumps(obj), f"{code} {obj}")
+    os.environ.pop("RAILWAY_API_TOKEN",None); os.environ.pop("RAILWAY_PROJECT_ID",None)
+    check("railway: unconfigured setup note names env vars",
+          RW.configured() is False and "RAILWAY_PROJECT_ID" in RW.SETUP_NOTE)
     check("vps: other customer cannot refresh order",
           vps_panel.refresh_vps_order("alice", order["id"])[0] == 404)
     admin_orders = vps_panel.admin_vps_orders()

@@ -402,6 +402,16 @@ class RenderClient:
     def delete_service(self, service_id: str) -> dict:
         return self.request("DELETE", self._service_path(service_id))
 
+    def set_env_var(self, service_id: str, key: str, value: str) -> dict:
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", str(key or "")):
+            raise RenderError("invalid env var name")
+        return self.request("PUT", self._service_path(
+            service_id, f"/env-vars/{key}"), {"value": str(value)})
+
+    def trigger_deploy(self, service_id: str) -> dict:
+        return self.request("POST", self._service_path(service_id, "/deploys"),
+                            {"clearCache": "do_not_clear"})
+
 
 def fetch_child_status(service_url: str, transport=None,
                        timeout: float = 10.0) -> dict:

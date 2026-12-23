@@ -347,8 +347,22 @@ A self-contained SSH gateway deployed as a Render Docker web service:
 
 ## Stable SSH address (same host:port forever)
 
-Preference order: **FRP (own relay VPS) > playit.gg static > Pinggy
-token > free Pinggy (rotates)**. Free relay addresses always change;
+Preference order: **Railway relay > FRP > playit > Pinggy (rotates)**.
+
+### Railway auto-relay for every dedicated VPS (one-time owner setup)
+1. Railway → Account Settings → Tokens → create token; copy project ID
+   from Railway project Settings (SSH Relay Tunnel project).
+2. Render **MAIN ssh-gateway only** → Environment: `RAILWAY_API_TOKEN`
+   and `RAILWAY_PROJECT_ID` (never chat, never on child services).
+3. Done: every new dedicated VPS automatically gets its own Railway
+   `ssh-relay-<order>` service + TCP proxy (internal 7000) + generated
+   token, child env `RELAY_ADDR`/`RELAY_TOKEN` set for it, fixed
+   Termius host:port on the order. Existing VPS migrate on Refresh
+   status. Failure keeps Pinggy fallback and Refresh retries. Optional:
+   `RAILWAY_ENVIRONMENT_ID`, `RAILWAY_RELAY_REPO` (default
+   `Masrofii/ssh-relay`), `RAILWAY_RELAY_BRANCH` (default `main`).
+   Note each relay service uses Railway free-plan credit; many VPS =
+   many small relay services. Free relay addresses always change;
 a forever address needs one of these:
 
 ### Option A — playit.gg (free static)
