@@ -2154,6 +2154,7 @@ def main() -> int:
           and _payload2.get("autoDeploy") == "yes"
           and "PUBLIC_HOSTNAME" not in _penv2, str(_penv2))
     relay_checks()
+    railway_checks()
     audit_checks()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
@@ -2217,6 +2218,64 @@ def relay_checks() -> None:
             if v is None: _os.environ.pop(k, None)
             else: _os.environ[k] = v
         C.clear_public_ssh()
+
+
+def railway_checks() -> None:
+    import socket, threading
+    import gwrelay
+    env = {"RELAY_ADDR": "maglev.proxy.rlwy.net:14800", "RELAY_TOKEN": "s3cret-token"}
+    check("railway: config valid", C.relay_configured(env) and C.relay_addr(env)["port"] == 14800)
+    check("railway: bad config rejected",
+          not C.relay_configured({})
+          and not C.relay_configured({**env, "RELAY_ADDR": "nohost"})
+          and not C.relay_configured({**env, "RELAY_ADDR": "h:99999"})
+          and not C.relay_configured({**env, "RELAY_TOKEN": "a b"}))
+    check("railway: status hides token", "s3cret" not in repr(C.relay_status(env)))
+
+    C.clear_public_ssh()
+    C.write_public_ssh("a.example.com", 1000, "frp")
+    C.write_public_ssh("maglev.proxy.rlwy.net", 14800, "railway")
+    for other in ("frp", "playit", "pinggy"):
+        C.write_public_ssh("b.example.com", 2000, other)
+    check("railway: outranks other relays", C.public_ssh_address()["provider"] == "railway")
+    C.clear_public_ssh()
+
+    relay_srv = socket.create_server(("127.0.0.1", 0))
+    sshd_srv = socket.create_server(("127.0.0.1", 0))
+    relay_srv.settimeout(5)
+    sshd_srv.settimeout(0.3)
+    pool = gwrelay.Pool("127.0.0.1", relay_srv.getsockname()[1], "s3cret-token",
+                        size=1, sshd_addr=sshd_srv.getsockname())
+    pool.start()
+    try:
+        conn, _ = relay_srv.accept()
+        conn.settimeout(5)
+        line = conn.makefile("rb", buffering=0).readline()
+        check("railway: AUTH line", line == b"AUTH s3cret-token\n")
+        conn.sendall(b"OK\n")
+        try:
+            sshd_srv.accept()
+            idle = False
+        except socket.timeout:
+            idle = True
+        check("railway: idle pool never dials sshd", idle)
+        conn.sendall(b"SSH-2.0-client\r\n")
+        sshd_srv.settimeout(5)
+        local, _ = sshd_srv.accept()
+        local.settimeout(5)
+        got = local.recv(100)
+        local.sendall(b"SSH-2.0-server\r\n")
+        check("railway: forwards both ways",
+              got == b"SSH-2.0-client\r\n" and conn.recv(100) == b"SSH-2.0-server\r\n")
+        refill, _ = relay_srv.accept()
+        check("railway: pool refills after pairing", True)
+        pool.stop.set()
+        for s in (conn, local, refill):
+            s.close()
+    finally:
+        pool.stop.set()
+        relay_srv.close()
+        sshd_srv.close()
 
 
 if __name__ == "__main__":

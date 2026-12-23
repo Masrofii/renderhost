@@ -2115,7 +2115,7 @@ def write_public_ssh(host: str, port: int, provider: str = "pinggy") -> dict:
             or not (1 <= doc["port"] <= 65535):
         raise ValueError(f"invalid public ssh endpoint {host!r}:{port!r}")
     current = public_ssh_address()
-    rank = {"frp": 3, "playit": 2, "pinggy": 1}
+    rank = {"railway": 4, "frp": 3, "playit": 2, "pinggy": 1}
     if rank.get(str(current.get("provider") or ""), 0) > rank.get(provider, 0):
         return current
     atomic_write_json(public_ssh_path(), doc, mode=0o644)
@@ -2140,6 +2140,51 @@ def clear_public_ssh(provider: str | None = None) -> bool:
         return True
     except OSError:
         return False
+
+
+# --------------------------------------------------------------------------- railway relay
+# Outbound pool to the owner's Railway TCP relay (gwrelay.py). RELAY_ADDR
+# is also the public SSH address. RELAY_TOKEN is never logged or returned.
+def relay_addr(env: dict | None = None) -> dict:
+    env = os.environ if env is None else env
+    host, sep, port_text = str(env.get("RELAY_ADDR", "")).strip().rpartition(":")
+    host = _valid_relay_host(host) if sep else ""
+    port = _frp_port(port_text, None)
+    if not host or not port or not (1 <= port <= 65535):
+        return {}
+    return {"host": host, "port": port, "provider": "railway"}
+
+
+def relay_token(env: dict | None = None) -> str:
+    env = os.environ if env is None else env
+    return str(env.get("RELAY_TOKEN", "")).strip()
+
+
+def relay_config(env: dict | None = None) -> dict:
+    env = os.environ if env is None else env
+    raw, addr, token = str(env.get("RELAY_ADDR", "")).strip(), relay_addr(env), relay_token(env)
+    any_set = bool(raw or token)
+    errors = []
+    if any_set and not addr:
+        errors.append("RELAY_ADDR must be host:port")
+    if any_set and (not token or any(c.isspace() for c in token)):
+        errors.append("RELAY_TOKEN must be set, without whitespace")
+    return {"configured": bool(any_set and not errors), "any_set": any_set,
+            "host": addr.get("host"), "port": addr.get("port"), "errors": errors}
+
+
+def relay_configured(env: dict | None = None) -> bool:
+    return relay_config(env)["configured"]
+
+
+def relay_status(env: dict | None = None) -> dict:
+    cfg = relay_config(env)
+    pub = public_ssh_address()
+    live = pub.get("provider") == "railway"
+    return {"enabled": cfg["any_set"], "configured": cfg["configured"],
+            "provider": "railway",
+            "address": f"{pub['host']}:{pub['port']}" if live else None,
+            "errors": cfg["errors"]}
 
 
 # --------------------------------------------------------------------------- playit relay
@@ -2294,7 +2339,10 @@ def connect_info(username: str = "user") -> dict:
         # Preference was decided at publish time (FRP > Pinggy token >
         # free Pinggy); here we only label honestly what is live.
         provider = str(pub.get("provider") or "pinggy")
-        if provider == "frp":
+        if provider == "railway":
+            note = ("Stable Railway relay address — fixed host/port, "
+                    "save it in Termius.")
+        elif provider == "frp":
             note = ("Stable relay address (your FRP relay) — fixed "
                     "host/port, save it in Termius; it does not change "
                     "on reconnect.")
@@ -2316,7 +2364,10 @@ def connect_info(username: str = "user") -> dict:
     else:
         # Nothing published yet: status stays 'starting', never 'ready'
         # on config alone — FRP must log in + start its proxy first.
-        if playit_configured():
+        if relay_configured():
+            note = ("public endpoint starting… (Railway relay connecting; "
+                    "refresh in a few seconds)")
+        elif playit_configured():
             note = ("public endpoint starting… (playit agent connecting; "
                     "refresh in a few seconds)")
             if pinggy_enabled():
@@ -2341,7 +2392,7 @@ def connect_info(username: str = "user") -> dict:
                        "; use the tailnet or cloudflared fallback below"))
         termius = {"host": None, "port": None, "username": user,
                    "auth": "SSH password or key", "via": "starting",
-                   "provider": "frp" if frp["configured"] else ("playit" if playit_configured() else "pinggy"),
+                   "provider": "railway" if relay_configured() else "frp" if frp["configured"] else ("playit" if playit_configured() else "pinggy"),
                    "status": "starting", "note": note}
         ssh_cmd = ""
     # A child has no Cloudflare tunnel / tailnet of its own unless the
@@ -2456,6 +2507,7 @@ def collect_status_offline(username: str | None = None) -> dict:
         "users": user_stats,
         "relay": {"tsnet": tsnet_address(), "tailscale": tailscale_address(),
                   "frp": frp_status(), "playit": playit_status(),
+                  "railway": relay_status(),
                   "public_ssh": public_ssh_address(), "connect": connect},
         "health": health,
         "health_summary": summary,
