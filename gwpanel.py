@@ -1679,9 +1679,9 @@ class Panel:
             data = self._load()
             n = 0
             for order in data["vps_orders"].values():
-                if order.get("status") in ("live", "provisioning") and \
-                        (order.get("termius") or {}).get("provider") != "railway":
-                    self._ensure_railway_relay_locked(order); n += 1
+                if order.get("status") in ("live", "provisioning", "suspended"):
+                    self.logger(f"VPS auto-relay check order={order.get('id')} status={order.get('status')}")
+                    self._refresh_order_locked(order); n += 1
             if n:
                 self._save(data)
             return n
