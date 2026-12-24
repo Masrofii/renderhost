@@ -48,7 +48,7 @@ PLANS = {
     "plus":    {"label": "Plus",    "price_usd": 5, "servers": 10, "quota_mb": 2048},
 }
 # Owner: unlimited for practical purposes (still bounded by the disk itself).
-OWNER_PLAN = {"label": "Owner", "price_usd": 0, "servers": 999, "quota_mb": 4096}
+OWNER_PLAN = {"label": "Owner", "price_usd": 0, "servers": 9999, "quota_mb": 512000}
 TEMPLATES = {
     "python": {"label": "Python bot / API", "command": "python3 main.py",
                "files": {"main.py": "import os, time\nprint('bot online', flush=True)\n"
@@ -288,6 +288,7 @@ class Panel:
         self.auth_attempts: dict[str, list[float]] = {}
         self._watchdog_stop = threading.Event()
         self._watchdog_thread = None
+        self._owner_quota_sync_at = 0.0
 
     # -------------------------------------------------------------- storage
     def _load(self) -> dict:
@@ -1129,8 +1130,46 @@ class Panel:
             return 200, {"ok": True, "lines": tail,
                          "status": self.public_server(server)["status"]}
 
+    def sync_owner_quotas(self) -> int:
+        """Raise existing owner SSH/server quotas to max (disk upgrades).
+        Idempotent; returns owners updated. Safe to call periodically."""
+        if self.ssh_upsert is None:
+            return 0
+        if time.time() - self._owner_quota_sync_at < 60:
+            return 0
+        self._owner_quota_sync_at = time.time()
+        updated = 0
+        with self.lock:
+            data = self._load()
+            changed = False
+            for name, user in data["users"].items():
+                if not is_owner_name(name, user):
+                    continue
+                entry = C.merged_users_config().get(name, {})
+                if entry and int(entry.get("quota_mb") or 0) < OWNER_PLAN["quota_mb"] \
+                        and name not in C.env_user_names():
+                    code, obj = self.ssh_upsert(
+                        {"name": name, "quota_mb": OWNER_PLAN["quota_mb"]})
+                    if code == 200 and obj.get("ok"):
+                        updated += 1
+                for server in data["servers"].values():
+                    if server.get("owner") == name and \
+                            int(server.get("quota_mb") or 0) < OWNER_PLAN["quota_mb"]:
+                        server["quota_mb"] = OWNER_PLAN["quota_mb"]
+                        changed = True
+            if changed:
+                self._save(data)
+        if updated:
+            self.logger(f"PANEL owner quota raised to {OWNER_PLAN['quota_mb']}MB "
+                        f"for {updated} owner(s)")
+        return updated
+
     # -------------------------------------------------------------- watchdog
     def watchdog_once(self) -> None:
+        try:
+            self.sync_owner_quotas()
+        except Exception as exc:
+            self.logger(f"PANEL owner quota sync error: {exc}")
         with self.lock:
             data = self._load()
             for server in list(data["servers"].values()):

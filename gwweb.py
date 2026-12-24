@@ -1304,7 +1304,7 @@ def render_admin(status: dict) -> str:
             <div class="sub" id="fPwNote" style="margin-top:6px"></div>
             <label class="sub"><input type="checkbox" id="fGenPw"> Generate password (shown once)</label>
             <label class="sub" style="margin-left:14px"><input type="checkbox" id="fDisablePw"> Disable password login (key only)</label></div>
-            <div style="max-width:180px"><span class="lbl" style="margin-top:0">Quota (MB)</span><input id="fQuota" class="inp" type="number" min="1" max="4096" placeholder="default"></div>
+            <div style="max-width:180px"><span class="lbl" style="margin-top:0">Quota (MB)</span><input id="fQuota" class="inp" type="number" min="1" max="512000" placeholder="default"></div>
             <div style="display:flex;gap:10px">
               <button type="submit" class="btn pr" id="fSubmit">Create user</button>
               <button type="button" class="btn" id="fCancel">Reset</button>

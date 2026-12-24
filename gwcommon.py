@@ -503,6 +503,13 @@ def merged_users_config() -> dict:
                         entry["quota_mb"] = merged[name]["quota_mb"]
                 if entry["pubkeys"] or entry["password_login"]:
                     merged[name] = entry
+    # Owner(s) pinned via PANEL_OWNER_USERNAMES always get max quota,
+    # even if their stored entry predates a disk upgrade.
+    _owners = {n.strip().lower() for n in
+               os.environ.get("PANEL_OWNER_USERNAMES", "").split(",") if n.strip()}
+    for _name, _entry in merged.items():
+        if _name.lower() in _owners:
+            _entry["quota_mb"] = max(int(_entry.get("quota_mb") or 0), OWNER_QUOTA_MB)
     # Attach hashes for the internal sync path only. Callers that expose
     # user data must pick fields explicitly (never dump entries raw).
     hashes = read_password_hashes()
@@ -549,7 +556,9 @@ def env_user_names() -> list[str]:
     return sorted(n for n in parsed if valid_username(n))
 
 
-ADMIN_MAX_QUOTA_MB = 4096
+MAX_QUOTA_MB = 512000  # 500 GB disk, max sensible per-user quota
+ADMIN_MAX_QUOTA_MB = MAX_QUOTA_MB
+OWNER_QUOTA_MB = MAX_QUOTA_MB
 
 
 def admin_upsert_error(name, pubkeys, quota_mb, env_names, file_users,
@@ -719,6 +728,10 @@ def remove_signup_request(name: str) -> bool:
 
 
 def quota_for_user(username: str) -> int:
+    _owners = {n.strip().lower() for n in
+               os.environ.get("PANEL_OWNER_USERNAMES", "").split(",") if n.strip()}
+    if str(username or "").strip().lower() in _owners:
+        return OWNER_QUOTA_MB
     users = read_users_file()
     entry = users.get(username) if isinstance(users, dict) else None
     if isinstance(entry, dict):

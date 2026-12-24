@@ -474,7 +474,7 @@ def main() -> int:
     check("upsert: invalid keys rejected",
           C.admin_upsert_error("newbie", "!!!bad!!! x", 64, env_names, file_users)[1] == 400)
     check("upsert: quota out of range rejected",
-          C.admin_upsert_error("newbie", [key1], 99999, env_names, file_users)[1] == 400
+          C.admin_upsert_error("newbie", [key1], 999999, env_names, file_users)[1] == 400
           and C.admin_upsert_error("newbie", [key1], 0, env_names, file_users) is not None)
     check("upsert: quota-only update of missing user -> 404",
           C.admin_upsert_error("ghost", None, 64, env_names, file_users)[1] == 404)
@@ -857,8 +857,8 @@ def main() -> int:
           and opub["is_owner"] is True and opub["role"] == "owner"
           and opub["plan"] == "owner" and opub["plan_label"] == "Owner"
           and opub["plan_expires"] is None
-          and opub["limits"]["servers"] == 999
-          and opub["limits"]["quota_mb"] == 4096
+          and opub["limits"]["servers"] == 9999
+          and opub["limits"]["quota_mb"] == 512000
           and opub["payment_info"] == "", f"{code} {opub}")
     owner_bots = [panel.create_server("siteowner", {"name": f"obot{i}", "type": "bot",
                                                     "template": "bash"})[0]
@@ -1716,7 +1716,7 @@ def main() -> int:
             actor="siteowner")
         check("owner create: owner session creates another owner (no env pin)",
               code == 201 and obj["user"]["is_owner"] is True
-              and obj["user"]["limits"]["servers"] == 999
+              and obj["user"]["limits"]["servers"] == 9999
               and vps_panel.login(
                   {"username": "boss2",
                    "password": obj["generated_password"]})[0] == 200,
@@ -2262,6 +2262,12 @@ def main() -> int:
     check("connect: instance_label present", "instance_label" in _ci["termius"] or _ci["termius"].get("status") != "ready")
     import gwpanel as _gp
     check("panel: ensure_all_relays exists", hasattr(_gp.Panel, "ensure_all_relays"))
+    check("owner max: quota caps are 512000MB (500GB)",
+          C.MAX_QUOTA_MB == 512000 and C.ADMIN_MAX_QUOTA_MB == 512000
+          and _gp.OWNER_PLAN["quota_mb"] == 512000)
+    check("owner max: admin upsert accepts 512000, rejects above",
+          C.admin_upsert_error("someuser", None, 512000, [], {"someuser": {}}) is None
+          and C.admin_upsert_error("someuser", None, 512001, [], {"someuser": {}}) is not None)
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

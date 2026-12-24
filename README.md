@@ -83,8 +83,8 @@ A self-contained SSH gateway deployed as a Render Docker web service:
   make buys wait as `pending_payment` for your one-tap approve after
   payment. If `RENDER_API_KEY`/`RENDER_OWNER_ID` are unset, buys land in
   `awaiting_setup` with a clear owner message — no fake success.
-- **Panel owner**: the owner gets the unlimited **Owner** plan (999 servers,
-  4096 MB, no expiry, no upgrade UI) and full admin control from their panel
+- **Panel owner**: the owner gets the unlimited **Owner** plan (9999 servers,
+  512000 MB / 500 GB, no expiry, no upgrade UI) and full admin control from their panel
   login — no `GATEWAY_ADMIN_TOKEN` needed (the token still works as a
   fallback). Claim it either way: **register first** (with
   `PANEL_OWNER_USERNAMES` unset, the very first registered panel user
