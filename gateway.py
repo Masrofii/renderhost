@@ -2284,9 +2284,14 @@ def deep_health_loop(runtime: GatewayRuntime) -> None:
         runtime.write_health_locked()
     if runtime.stop_event.wait(8.0):
         return
+    relay_tick = 0
     while not runtime.stop_event.is_set():
         try:
             runtime.run_deep_health_check()
+            relay_tick += 1
+            if relay_tick % 5 == 1 and not C.instance_identity()["is_child"]:
+                threading.Thread(target=runtime.panel.ensure_all_relays,
+                                 daemon=True, name="relay-auto").start()
         except Exception as exc:
             runtime.log(f"deep health check error: {exc}")
         nxt = time.time() + interval

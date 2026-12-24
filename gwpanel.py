@@ -1672,6 +1672,20 @@ class Panel:
                 order["status"] = "live"
                 order["error"] = None
 
+    def ensure_all_relays(self) -> int:
+        """Auto-migrate live/provisioning orders to fixed Railway relay
+        without waiting for a Refresh tap. Returns orders attempted."""
+        with self.lock:
+            data = self._load()
+            n = 0
+            for order in data["vps_orders"].values():
+                if order.get("status") in ("live", "provisioning") and \
+                        (order.get("termius") or {}).get("provider") != "railway":
+                    self._ensure_railway_relay_locked(order); n += 1
+            if n:
+                self._save(data)
+            return n
+
     def refresh_vps_order(self, name: str, order_id: str,
                           admin: bool = False) -> tuple[int, dict]:
         with self.lock:

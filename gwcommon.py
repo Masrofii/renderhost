@@ -2341,6 +2341,20 @@ def connect_info(username: str = "user") -> dict:
     the Tailscale app + same tailnet), cloudflared fallback last."""
     user = username or "user"
     ident = instance_identity()
+    # Resolve placeholder "user" to a real SSH account on THIS instance:
+    # main gateway user (e.g. xpt_t) differs from child VPS user (owner).
+    ssh_users = []
+    try:
+        cfg = merged_users_config()
+        ssh_users = [{"name": n, "password_login": bool((e or {}).get("password_login"))}
+                     for n, e in sorted(cfg.items()) if valid_username(n)]
+    except Exception:
+        ssh_users = []
+    if user == "user" and ssh_users:
+        pw = [u["name"] for u in ssh_users if u["password_login"]]
+        user = pw[0] if pw else ssh_users[0]["name"]
+    instance_label = (f"dedicated VPS {ident['name']}" if ident["is_child"]
+                      else "main gateway (not a dedicated VPS)")
     ts = tailscale_address()
     # Main keeps advertising its tailnet fallback; a child only when
     # Tailscale is actually configured on the child (a stale fqdn file
@@ -2373,7 +2387,8 @@ def connect_info(username: str = "user") -> dict:
         termius = {"host": pub["host"], "port": int(pub["port"]),
                    "username": user, "auth": "SSH password or key",
                    "via": "public-tcp-relay", "provider": provider,
-                   "status": "ready", "note": note}
+                   "status": "ready", "note": note,
+                   "instance_label": instance_label, "ssh_users": ssh_users}
         ssh_host = f"[{pub['host']}]" if ":" in pub["host"] else pub["host"]
         ssh_cmd = f"ssh -p {pub['port']} {user}@{ssh_host}"
     else:

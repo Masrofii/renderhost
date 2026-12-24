@@ -2257,6 +2257,11 @@ def main() -> int:
     relay_checks()
     railway_checks()
     audit_checks()
+    # connect_info resolves real SSH user + labels main vs child
+    _ci = C.connect_info("user")
+    check("connect: instance_label present", "instance_label" in _ci["termius"] or _ci["termius"].get("status") != "ready")
+    import gwpanel as _gp
+    check("panel: ensure_all_relays exists", hasattr(_gp.Panel, "ensure_all_relays"))
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 
