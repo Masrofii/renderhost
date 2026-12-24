@@ -241,6 +241,30 @@ def audit_checks() -> None:
               payload_ok and R.price_label("starter", True)
               == R.price_label("starter"))
 
+
+        # packages manager: validation, sudo honesty, UI, apt manifest
+        import gwpackages as PKG
+        check("packages: name validation",
+              PKG.validate("apt", "jq") == "jq"
+              and PKG.validate("apt", "../etc") is None
+              and PKG.validate("apt", "-y") is None
+              and PKG.validate("pip", "requests") == "requests"
+              and PKG.validate("pip", "https://x/y") is None
+              and PKG.validate("npm", "@scope/pkg") == "@scope/pkg"
+              and PKG.validate("npm", "pkg;rm") is None)
+        code, obj = PKG.start_job("bandit", "apt", "install", "sudo")
+        check("packages: sudo honestly refused, no fake root",
+              code == 400 and "cannot grant real root" in obj["error"])
+        code, obj = PKG.start_job("bandit", "apt", "install", "jq;id")
+        check("packages: injection rejected", code == 400)
+        dash = P.render_dashboard()
+        check("packages: UI view + nav + search",
+              'id="view-packages"' in dash and 'id="nav-packages"' in dash
+              and 'id="pkgSearch"' in dash and "loadPackages" in dash)
+        check("packages: catalog has tmux/jq/sudo note",
+              any(t["name"] == "tmux" for t in PKG.APT_CATALOG)
+              and any(t["name"] == "jq" for t in PKG.APT_CATALOG))
+
         # JS wiring: every literal panel API URL is a real route, every
         # static element id referenced exists (gwToasts is created by gwui)
         known = ("/panel/api/register", "/panel/api/login",
@@ -248,7 +272,9 @@ def audit_checks() -> None:
                  "/panel/api/me", "/panel/api/monitor",
                  "/panel/api/monitor/kill", "/panel/api/servers",
                  "/panel/api/vps/buy", "/panel/api/2fa/setup",
-                 "/panel/api/2fa/enable", "/panel/api/2fa/disable")
+                 "/panel/api/2fa/enable", "/panel/api/2fa/disable",
+                 "/panel/api/packages", "/panel/api/packages/action",
+                 "/panel/api/packages/job")
         dynamic = ("/panel/api/servers/", "/panel/api/vps/")
         pages = [P.render_dashboard(), P.render_auth_page("login"),
                  P.render_auth_page("register")]

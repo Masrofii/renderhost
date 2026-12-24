@@ -1945,6 +1945,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return
                 self._json(200, runtime.panel.monitor(name))
                 return
+            if path == "/panel/api/packages":
+                name = self._panel_user()
+                if not name:
+                    self._json(401, {"ok": False, "error": "login required"})
+                    return
+                code, obj = runtime.panel.packages_overview(name)
+                self._json(code, obj)
+                return
             if path == "/panel/api/me":
                 name = self._panel_user()
                 if not name:
@@ -2102,6 +2110,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 name = self._panel_user()
                 if not name:
                     self._json(401, {"ok": False, "error": "login required"})
+                    return
+                if parsed.path == "/panel/api/packages/action":
+                    code, obj = panel.packages_action(name, payload)
+                    self._json(code, obj)
+                    return
+                if parsed.path == "/panel/api/packages/job":
+                    code, obj = panel.packages_job(name, payload)
+                    self._json(code, obj)
                     return
                 if parsed.path == "/panel/api/monitor/kill":
                     code, obj = panel.kill_process(name, payload)

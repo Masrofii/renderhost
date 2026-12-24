@@ -35,6 +35,7 @@ import gwmonitor as M
 import gwui
 import gwrender as R
 import gwrailway as RW
+import gwpackages as PKG
 
 try:
     import resource
@@ -673,6 +674,17 @@ class Panel:
         snap["user"] = self.public_user(name)
         snap["connect"] = C.connect_info(name)
         return snap
+
+    def packages_overview(self, name: str) -> tuple[int, dict]:
+        return PKG.overview(name)
+
+    def packages_action(self, name: str, payload: dict) -> tuple[int, dict]:
+        return PKG.start_job(name, str(payload.get("kind") or ""),
+                             str(payload.get("action") or ""),
+                             str(payload.get("package") or ""))
+
+    def packages_job(self, name: str, payload: dict) -> tuple[int, dict]:
+        return PKG.job_status(name, str(payload.get("job_id") or ""))
 
     def kill_process(self, name: str, payload: dict) -> tuple[int, dict]:
         raw_pid = payload.get("pid")
@@ -2943,21 +2955,94 @@ function delFile(path,btn){if(!confirm("Delete "+path+"?"))return;
     msg(x.j.ok?"✓ deleted "+path:("✗ "+(x.j.error||"delete failed")),x.j.ok);
     return loadFiles("");});});}
 
+var PKG_DATA=null,PKG_JOB_TIMER=null;
+function loadPackages(){
+  return api("/panel/api/packages").then(function(x){
+    if(!x.j.ok){msg("✗ "+(x.j.error||"packages failed"));return;}
+    PKG_DATA=x.j;renderPackages();
+  }).catch(function(){msg("✗ could not load packages");});
+}
+function pkgRow(kind,name,desc,installed,actionLabel){
+  return "<div class='row pkg-row' data-search='"+esc((name+" "+desc).toLowerCase())+"'>"+
+    "<span><b>"+esc(name)+"</b> <span class='sub'>"+esc(desc)+"</span></span>"+
+    (installed?"<span class='tag ok'>installed</span>":"")+
+    (actionLabel?"<button class='btn"+(actionLabel==="Install"?" pr":" danger")+
+      "' onclick=\"pkgAction('"+kind+"','"+(actionLabel==="Install"?"install":"uninstall")+
+      "','"+esc(name)+"',this)\">"+actionLabel+"</button>":"")+"</div>";
+}
+function renderPackages(){
+  if(!PKG_DATA)return;
+  var q=($("pkgSearch")?$("pkgSearch").value:"").trim().toLowerCase();
+  function filt(html){return html;}
+  $("pkgSudoNote").textContent=PKG_DATA.sudo_note||"";
+  $("pkgPreinstalled").innerHTML=PKG_DATA.preinstalled.map(function(t){
+    return pkgRow("apt",t.name,"preinstalled in image",t.installed,"");}).join("");
+  var aptIn={};PKG_DATA.apt_installed.forEach(function(n){aptIn[n]=1;});
+  $("pkgApt").innerHTML=PKG_DATA.apt_catalog.map(function(t){
+    var inst=!!aptIn[t.name];
+    return pkgRow("apt",t.name,t.desc+" · command: "+t.binary,inst,
+      t.name==="sudo"?"":(inst?"Uninstall":"Install"));}).join("")+
+    PKG_DATA.apt_installed.filter(function(n){
+      return !PKG_DATA.apt_catalog.some(function(t){return t.name===n;});})
+      .map(function(n){return pkgRow("apt",n,"user-space apt package",true,"Uninstall");}).join("");
+  $("pkgPip").innerHTML=PKG_DATA.pip_installed.length?PKG_DATA.pip_installed.map(function(t){
+    return pkgRow("pip",t.name,"pip "+t.version,true,"Uninstall");}).join("")
+    :"<div class='sub'>No pip user packages yet — install one above (e.g. requests, yt-dlp).</div>";
+  $("pkgNpm").innerHTML=PKG_DATA.npm_installed.length?PKG_DATA.npm_installed.map(function(t){
+    return pkgRow("npm",t.name,"npm "+t.version,true,"Uninstall");}).join("")
+    :"<div class='sub'>No npm user packages yet — install one above (e.g. pm2, nodemon).</div>";
+  if(q){document.querySelectorAll(".pkg-row").forEach(function(r){
+    r.style.display=r.dataset.search.indexOf(q)>=0?"":"none";});}
+  var jobs=PKG_DATA.jobs||[];
+  if(jobs.length)showPkgJob(jobs[0]);
+}
+function showPkgJob(job){
+  var el=$("pkgJob");if(!el)return;
+  el.style.display="block";
+  $("pkgJobTitle").textContent=job.action+" "+job.kind+" "+job.package+" — "+job.status;
+  $("pkgJobLog").textContent=job.log||"(working…)";
+  $("pkgJobLog").scrollTop=$("pkgJobLog").scrollHeight;
+  if(job.status==="running"){
+    clearTimeout(PKG_JOB_TIMER);
+    PKG_JOB_TIMER=setTimeout(function(){
+      api("/panel/api/packages/job","POST",{job_id:job.id}).then(function(x){
+        if(x.j.ok){showPkgJob(x.j.job);
+          if(x.j.job.status!=="running"){msg(x.j.job.status==="done"?"✓ package job done":"✗ package job failed — see log",x.j.job.status==="done");loadPackages();}}
+      });},2000);
+  }
+}
+function pkgAction(kind,action,name,btn){
+  if(action==="uninstall"&&!confirm("Uninstall "+kind+" package "+name+"?"))return;
+  return withBusy(btn,action==="install"?"Installing…":"Removing…",function(){
+    return api("/panel/api/packages/action","POST",
+      {kind:kind,action:action,package:name}).then(function(x){
+      if(x.j.ok){msg("package job started — watch log below",true);showPkgJob(x.j.job);}
+      else msg("✗ "+(x.j.error||"failed"));
+    });});
+}
+function pkgCustomInstall(btn){
+  var kind=$("pkgKind").value,name=$("pkgName").value.trim();
+  if(!name){fieldErr("pkgName","pkgNameErr","Enter a package name (e.g. jq, requests, pm2).");return;}
+  fieldErr("pkgName","pkgNameErr","");
+  return pkgAction(kind,"install",name,btn);
+}
+
 var VIEW="monitor",MON_HIST={cpu:[],mem:[],down:[],up:[]},SEL_PID=null,MON_TIMER=null;
 var PROCS=[],PROC_SORT={key:"cpu_percent",dir:-1},VIEW_SHOWN=false;
 function showView(name){
   VIEW=name;
-  ["terminal","files","hosting","monitor"].forEach(function(v){
+  ["terminal","files","hosting","monitor","packages"].forEach(function(v){
     var el=$("view-"+v);if(el)el.classList.toggle("active",v===name);
     var b=$("nav-"+v);if(b){b.classList.toggle("active",v===name);
       if(v===name)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");}
   });
-  var titles={terminal:"Terminal",files:"File Explorer",hosting:"Hosting",monitor:"Monitor"};
+  var titles={terminal:"Terminal",files:"File Explorer",hosting:"Hosting",monitor:"Monitor",packages:"Packages"};
   if($("viewTitle")){$("viewTitle").textContent=titles[name]||name;
     if(VIEW_SHOWN)$("viewTitle").focus({preventScroll:true});}
   VIEW_SHOWN=true;
   if(name==="monitor")loadMonitor();
   if(name==="terminal")renderTerminal();
+  if(name==="packages")loadPackages();
 }
 function copyText(t,label,btn){
   function ok(){msg("✓ "+(label||"copied"),true);
@@ -3241,6 +3326,7 @@ def render_dashboard() -> str:
   <button class="navbtn active" id="nav-monitor" onclick="showView('monitor')" aria-current="page"><span class="dot"></span>Monitor</button>
   <button class="navbtn" id="nav-hosting" onclick="showView('hosting')"><span class="dot"></span>Hosting</button>
   <button class="navbtn" id="nav-terminal" onclick="showView('terminal')"><span class="dot"></span>Terminal</button>
+  <button class="navbtn" id="nav-packages" onclick="showView('packages')"><span class="dot"></span>Packages</button>
   <button class="navbtn" id="nav-files" onclick="showView('files')"><span class="dot"></span>File Explorer</button>
   <a class="navbtn" id="adminLink" href="/admin" style="display:none;text-decoration:none"><span class="dot"></span>Admin</a>
   <a class="navbtn" href="/" style="text-decoration:none"><span class="dot"></span>Home</a>
@@ -3307,6 +3393,31 @@ def render_dashboard() -> str:
   <label class="btn" style="margin:0;text-transform:none;letter-spacing:0">Upload ≤1MB
   <input type="file" style="display:none" onchange="uploadFile(this)"></label></div></div>
   <div class="card sub" id="filesHint">Pick a bot server in Hosting → Console &amp; files, then edit its files here.</div>
+</section>
+
+
+<section class="view" id="view-packages">
+  <div class="card" style="margin-top:16px"><h2>Packages — install tools without root</h2>
+  <div class="sub">Installs into your own <code>~/.local</code> (already first in PATH), per SSH user.
+  pip = Python packages · npm = Node packages · apt = Debian .deb extracted user-space
+  (dependencies not auto-installed; missing-library errors show in the job log).</div>
+  <div class="sub" id="pkgSudoNote" style="margin-top:8px"></div>
+  <label>Search packages</label>
+  <input class="inp" id="pkgSearch" type="search" placeholder="tmux, jq, requests, pm2…" autocomplete="off" oninput="renderPackages()">
+  <label>Install custom package</label>
+  <div class="row" style="justify-content:flex-start">
+    <select class="inp" id="pkgKind" style="max-width:120px"><option value="apt">apt</option><option value="pip">pip</option><option value="npm">npm</option></select>
+    <input class="inp mono" id="pkgName" placeholder="package name" aria-describedby="pkgNameErr" style="flex:1">
+    <button class="btn pr" onclick="pkgCustomInstall(this)">Install</button>
+  </div>
+  <div class="field-err" id="pkgNameErr" role="alert"></div>
+  <div id="pkgJob" style="display:none;margin-top:12px"><b id="pkgJobTitle"></b>
+  <pre id="pkgJobLog" class="mono" tabindex="0" aria-label="Package job log"></pre></div>
+  </div>
+  <div class="card"><h2>Apt tools (user-space)</h2><div id="pkgApt">loading…</div></div>
+  <div class="card"><h2>pip packages (yours)</h2><div id="pkgPip">loading…</div></div>
+  <div class="card"><h2>npm packages (yours)</h2><div id="pkgNpm">loading…</div></div>
+  <div class="card"><h2>Preinstalled tools</h2><div id="pkgPreinstalled">loading…</div></div>
 </section>
 
 <section class="view" id="view-hosting">

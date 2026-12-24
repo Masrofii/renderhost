@@ -506,3 +506,11 @@ env — never the owner's `RENDER_API_KEY` or `TUNNEL_TOKEN`.
 - **Child VPS live but no Termius endpoint yet**: refresh the order —
   the endpoint appears once the child's relay publishes it via its
   `/api/status`.
+
+## Packages manager (panel → Packages)
+Install tools without root into your own `~/.local` (first in PATH):
+pip (`--user`), npm (`-g --prefix ~/.local`), and apt packages via
+`apt-get download` + `dpkg-deb -x` extraction with binaries symlinked to
+`~/.local/bin`. Apt dependencies are not auto-resolved. There is no real
+root/sudo for SSH users in this container; the manager is the honest
+user-space alternative. Jobs run as your SSH user with live logs.

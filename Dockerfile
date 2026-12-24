@@ -102,7 +102,7 @@ RUN arch="$(dpkg --print-architecture)" \
     && curl -fsSL -o /usr/local/bin/playit "https://github.com/playit-cloud/playit-agent/releases/download/v${PLAYIT_VERSION}/playit-linux-${pa}" \
     && chmod 755 /usr/local/bin/playit
 
-COPY gwcommon.py gwui.py gwweb.py gateway.py gwshell.py gwpanel.py gwrender.py gwmonitor.py gwrelay.py gwrailway.py /usr/local/bin/
+COPY gwcommon.py gwui.py gwweb.py gateway.py gwshell.py gwpanel.py gwrender.py gwmonitor.py gwrelay.py gwrailway.py gwpackages.py /usr/local/bin/
 COPY gw-neofetch /usr/local/bin/gw-neofetch
 COPY gw-shell /usr/local/bin/gw-shell
 
