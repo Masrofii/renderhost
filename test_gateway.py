@@ -2267,6 +2267,11 @@ def main() -> int:
     check("owner max: quota caps are 512000MB (500GB)",
           C.MAX_QUOTA_MB == 512000 and C.ADMIN_MAX_QUOTA_MB == 512000
           and _gp.OWNER_PLAN["quota_mb"] == 512000)
+    import gwrailway as _rw
+    _h = _rw.RailwayClient({"token": "x", "project_id": "p"})._headers("bearer")
+    check("railway: non-urllib User-Agent (Cloudflare 1010 fix)",
+          "urllib" not in _h.get("User-Agent", "urllib").lower()
+          and bool(_h.get("User-Agent")))
     check("owner max: admin upsert accepts 512000, rejects above",
           C.admin_upsert_error("someuser", None, 512000, [], {"someuser": {}}) is None
           and C.admin_upsert_error("someuser", None, 512001, [], {"someuser": {}}) is not None)
