@@ -1641,10 +1641,24 @@ class Panel:
                      or "").strip().lower()
         if not target:
             return 400, {"ok": False, "error": "username is required"}
+        created_pw = None
         with self.lock:
-            if target not in self._load()["users"]:
-                return 404, {"ok": False, "error": "user not found"}
-        return self.buy_vps(target, payload, admin_assign=True, actor=actor)
+            exists = target in self._load()["users"]
+        if not exists:
+            # One-click assign: SSH-only users (e.g. bandit) may have no
+            # panel account yet — create it instead of dead-ending 404.
+            code, obj = self.admin_create_user(
+                {"username": target, "plan": "free",
+                 "generate_password": True}, actor=actor)
+            if code not in (200, 201):
+                return code, obj
+            created_pw = obj.get("generated_password")
+        code, obj = self.buy_vps(target, payload, admin_assign=True,
+                                 actor=actor)
+        if created_pw:
+            obj["panel_user_created"] = target
+            obj["generated_panel_password"] = created_pw
+        return code, obj
 
     def list_vps_orders(self, name: str) -> list[dict]:
         with self.lock:

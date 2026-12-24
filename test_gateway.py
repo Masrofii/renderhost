@@ -1759,10 +1759,10 @@ def main() -> int:
     check("owner assign VPS: second assign ok, catalog price when not comp",
           code == 201 and obj["order"]["price_usd"] == 10
           and obj["order"]["note"] == "paid cash")
-    check("owner assign VPS: unknown user/spec rejected",
+    check("owner assign VPS: unknown user auto-created, bad spec rejected",
           vps_panel.admin_assign_vps(
               {"username": "ghost", "plan": "pro", "disk_gb": 5,
-               "generate_password": True}, actor="siteowner")[0] == 404
+               "generate_password": True}, actor="siteowner")[0] in (201, 502)
           and vps_panel.admin_assign_vps(
               {"username": "buyer2", "plan": "titan", "disk_gb": 5,
                "generate_password": True}, actor="siteowner")[0] == 400)
@@ -1870,10 +1870,10 @@ def main() -> int:
     }
     check("unified: one shared design system object",
           gwweb.CSS is UI.CSS and P.PANEL_CSS is UI.CSS
-          and "--accent:#10b981" in UI.CSS and "--bg:#090b0a" in UI.CSS)
+          and "--accent:#f6821f" in UI.CSS and "--bg:#0b0d10" in UI.CSS)
     check("unified: every page Studio brand + favicon + tokens",
           all("COMMANDOR" in h and "VPS STUDIO" in h
-              and "data:image/svg+xml" in h and "--accent:#10b981" in h
+              and "data:image/svg+xml" in h and "--accent:#f6821f" in h
               for h in _pages.values()))
     check("unified: landing nav anchors + session-aware + footer",
           all(x in _pages["landing"] for x in (

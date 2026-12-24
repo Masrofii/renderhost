@@ -1072,8 +1072,9 @@ function assignVps(btn){
     var o=d.order||{};
     if(d.ok||o.id){
       toast("VPS assigned to "+name+": "+(o.status||""),!!d.ok);
+      if(d.generated_panel_password)toast("panel user "+name+" created — password shown below",true);
       if(d.generated_password)
-        showGeneratedPw("avOut",o.ssh_username||name,d.generated_password,
+        showGeneratedPw("avOut",o.ssh_username||name,d.generated_password+(d.generated_panel_password?"\nPanel login password: "+d.generated_panel_password:""),
                         "Generated SSH password for "+name+"'s dedicated VPS");
       else{$("avOut").style.display="block";
         $("avOut").innerHTML="<b>Dedicated VPS for "+esc(name)+"</b>: "+esc(o.status||"")+
