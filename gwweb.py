@@ -204,7 +204,7 @@ def render_motd(status: dict, color: bool = False, user: str | None = None) -> s
         out.append(f"    On your tailnet: {conn.get('tailscale')}")
     if conn.get('cloudflared'):
         out.append(f"    Fallback: {conn.get('cloudflared')}")
-    out.append("  Tools preinstalled: neofetch (gw-neofetch, instant RAM/CPU/disk) git curl wget nano vim htop zip unzip python3 pip node npm")
+    out.append("  Tools preinstalled: neofetch (gw-neofetch, instant RAM/CPU/disk) git curl wget nano vim htop tmux screen zip unzip python3 pip node npm")
     out.append("  No apt/sudo (non-root): pip install --user <pkg> · npm install -g --prefix ~/.local <pkg>")
     out.append("  Inside: `gw-status` shows this screen · `df -h /data` · `du -sh ~` · `exit` logs out")
     out.append("")

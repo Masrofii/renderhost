@@ -48,6 +48,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         nano \
         vim-tiny \
         htop \
+        tmux \
+        screen \
         zip \
         unzip \
         ca-certificates \
