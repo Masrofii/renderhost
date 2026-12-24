@@ -2103,44 +2103,37 @@ PANEL_CSS = gwui.CSS  # shared COMMANDOR VPS STUDIO design system (gwui.py)
 # inline field errors, empty states, usage bars, order timeline, numbered
 # connection steps, graph axis captions, sortable headers, mobile/focus fixes.
 PANEL_EXTRA_CSS = """
-.field-err{display:none;color:#fecaca;font-size:13px;margin-top:5px;line-height:1.45}
+.field-err{display:none;color:#fb7185;font-size:11px;margin-top:5px;line-height:1.5}
 .field-err.show{display:block}
-.inp[aria-invalid="true"]{border-color:rgba(248,113,113,.65)}
-.empty{border:1px dashed var(--line);border-radius:12px;padding:18px;text-align:center;color:var(--muted)}
-.empty b{color:var(--txt);display:block;margin-bottom:4px;font-size:15px}
-.usagebars{margin:10px 0 2px;display:grid;gap:8px;max-width:560px}
-.usagebar-row{font-size:13px;color:var(--muted)}
-.usagebar-row .row{margin-bottom:3px}
-.usagebar{height:8px;background:var(--inset);border:1px solid var(--line);border-radius:99px;overflow:hidden}
-.usagebar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .4s}
-.usagebar i.warn{background:linear-gradient(90deg,#f59e0b,#ef4444)}
+.inp[aria-invalid="true"]{border-color:#f43f5e;box-shadow:0 0 0 2px rgb(244 63 94/.15)}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:40px 20px;color:var(--muted);line-height:1.6}
+.empty b{color:#e5e7eb;display:block;margin-bottom:4px;font-size:12px;font-weight:600}
+.usagebars{margin-top:10px;display:grid;gap:8px;max-width:624px}
+.usagebar-row{font-size:12px;color:var(--muted)}
+.usagebar-row .row{margin-bottom:4px}
+.usagebar{height:6px;background:var(--panel2);border-radius:99px;overflow:hidden}
+.usagebar i{display:block;height:100%;border-radius:99px;background:var(--accent);transition:width .3s}
+.usagebar i.warn{background:#f59e0b}
 .timeline{display:flex;gap:0;list-style:none;margin:12px 0 4px;padding:0;flex-wrap:wrap}
-.timeline li{flex:1;min-width:96px;text-align:center;color:var(--muted);font-size:12.5px;position:relative;padding-top:18px}
-.timeline li:before{content:"";position:absolute;top:4px;left:50%;transform:translateX(-50%);width:11px;height:11px;border-radius:50%;background:var(--inset);border:2px solid var(--line)}
-.timeline li:after{content:"";position:absolute;top:9px;left:calc(-50% + 8px);right:calc(50% + 8px);height:2px;background:var(--line)}
+.timeline li{flex:1;min-width:96px;text-align:center;color:var(--muted);font-size:11px;font-weight:500;position:relative;padding-top:18px}
+.timeline li:before{content:"";position:absolute;top:4px;left:50%;transform:translateX(-50%);width:9px;height:9px;border-radius:50%;background:var(--panel);border:2px solid var(--line2)}
+.timeline li:after{content:"";position:absolute;top:8px;left:calc(-50% + 8px);right:calc(50% + 8px);height:2px;background:var(--line)}
 .timeline li:first-child:after{display:none}
-.timeline li.done{color:#bbf7d0}.timeline li.done:before{background:var(--accent);border-color:var(--accent)}
+.timeline li.done{color:#34d399}.timeline li.done:before{background:var(--accent);border-color:var(--accent)}
 .timeline li.done:after{background:var(--accent)}
-.timeline li.current{color:var(--txt);font-weight:700}
-.timeline li.current:before{border-color:var(--accent);box-shadow:0 0 0 4px rgba(16,185,129,.18)}
-.connsteps{margin:10px 0 10px 20px;padding:0;line-height:1.75;color:var(--muted);font-size:14px}
+.timeline li.current{color:var(--txt);font-weight:600}
+.timeline li.current:before{border-color:var(--accent);box-shadow:0 0 0 3px rgb(246 130 31/.18)}
+.connsteps{margin:10px 0 10px 20px;padding:0;line-height:1.75;color:var(--muted);font-size:13px}
 .connsteps b,.connsteps code{color:var(--txt)}
-.graphmeta{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);margin-top:4px;font-family:var(--mono)}
+.graphmeta{display:flex;justify-content:space-between;gap:8px;font-size:10px;color:var(--faint);margin-top:6px;font-family:var(--mono)}
 .sortbtn{background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:2px 0;text-transform:inherit;letter-spacing:inherit}
 .sortbtn:hover{color:var(--txt)}
-.buysummary{border:1px solid rgba(16,185,129,.35);background:rgba(16,185,129,.06);border-radius:12px;padding:14px 16px;margin-top:16px;line-height:1.7}
-.relayline{font-size:13.5px;margin:6px 0}
+.buysummary{border:1px solid rgb(124 58 13/.6);background:rgb(67 29 4/.25);border-radius:12px;padding:16px;margin-top:16px;line-height:1.7;font-size:13px}
+.relayline{font-size:13px;margin:6px 0}
 .btn[aria-busy="true"]{opacity:.65;cursor:wait}
-button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 #console{max-height:420px;overflow:auto}
-@media(max-width:760px){
- .main{padding:14px}.card{padding:16px}.row{flex-wrap:wrap;gap:8px}
- .btn{min-height:44px;padding:10px 14px}.inp{font-size:16px;min-height:44px}
- pre{overflow-x:auto;font-size:12.5px}.procwrap{overflow-x:auto}
- table.proc{min-width:560px}.graphgrid,.statgrid{grid-template-columns:1fr}
- .timeline li{min-width:76px;font-size:11.5px}.usagebars{max-width:none}
- .navbtn{min-height:44px}
-}
+.authwrap{max-width:360px;margin:48px auto;width:100%}
+.authwrap .card{padding:24px}
 """
 
 
@@ -2372,7 +2365,7 @@ def render_auth_page(mode: str) -> str:
     if not is_login and not registration_enabled():
         return _page("Registration disabled · " + gwui.brand(), f"""
 <style>{PANEL_EXTRA_CSS}</style>
-<div class="card" style="max-width:440px;margin:40px auto">
+<div class="card" style="max-width:408px;margin:48px auto;padding:24px">
   <h1>Registration disabled</h1>
   <div class="sub">Signups are closed on this panel (dedicated instance).
   Use your SSH login, or sign in if you already have an account.</div>
@@ -2387,7 +2380,7 @@ def render_auth_page(mode: str) -> str:
              if not is_login else "Registration is disabled on this panel")
     body = f"""
 <style>{PANEL_EXTRA_CSS}</style>
-<div class="card" style="max-width:440px;margin:40px auto">
+<div class="card" style="max-width:408px;margin:48px auto;padding:24px">
   <h1>{title}</h1>
   <div class="sub">{_esc(gwui.brand())} · {_esc(C.instance_identity()["web_host"])}</div>
   <div class="sub" style="margin-top:6px">{'Welcome back — log in to your panel (Monitor · Hosting · Terminal · File Explorer).' if is_login else 'Create your free panel account for SSH VPS + bot servers. You can upgrade or buy a dedicated VPS later.'}</div>
