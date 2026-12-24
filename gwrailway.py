@@ -70,7 +70,10 @@ class RailwayClient:
         self.transport = transport or _transport
         self.timeout = timeout
     def _headers(self, mode):
-        h = {"Content-Type": "application/json", "Accept": "application/json"}
+        # Railway sits behind Cloudflare, which 403s (error 1010) the
+        # default Python-urllib user agent; identify as a normal client.
+        h = {"Content-Type": "application/json", "Accept": "application/json",
+             "User-Agent": "commandor-gateway/1.0 (+https://gateway.commandor.my.id)"}
         if mode == "project":
             h["Project-Access-Token"] = self.cfg["token"]
         else:
@@ -99,6 +102,9 @@ class RailwayClient:
                 msgs.append(str(x))
         if not msgs and isinstance(doc.get("message"), str):
             msgs.append(doc["message"])
+        if not msgs and doc.get("title"):
+            msgs.append(str(doc["title"]) +
+                        (": " + str(doc["detail"]) if doc.get("detail") else ""))
         if not msgs:
             body = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
             body = body.strip()

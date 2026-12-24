@@ -1555,6 +1555,8 @@ def main() -> int:
     pt2=_ProjTok(); RW.RailwayClient(transport=pt2).gql("query{project{id}}")
     check("railway: RAILWAY_TOKEN_TYPE=project skips Bearer",
           len(pt2.seen)==1 and "Project-Access-Token" in pt2.seen[0])
+    check("railway: non-urllib User-Agent (Cloudflare 1010 guard)",
+          pt2.seen[0].get("User-Agent","").startswith("commandor-gateway/"))
     os.environ.pop("RAILWAY_TOKEN_TYPE",None)
     # Deleted Render service order -> deleted clean, no error spam
     class _Gone:
