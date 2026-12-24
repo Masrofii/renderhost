@@ -2,7 +2,8 @@
 """Auto-provision one Railway ssh-relay service per dedicated VPS.
 
 Main gateway only. Env (main Render service, never child):
-  RAILWAY_API_TOKEN   account/workspace token (Bearer)
+  RAILWAY_API_TOKEN   account/workspace token (Bearer) OR project token
+  RAILWAY_TOKEN_TYPE  optional: account|workspace|project (auto-detect fallback)
   RAILWAY_PROJECT_ID  project containing ssh-relay services
   RAILWAY_ENVIRONMENT_ID optional; default production/first env
   RAILWAY_RELAY_REPO  optional, default Masrofii/ssh-relay
@@ -15,8 +16,9 @@ import gwcommon as C
 
 API = "https://backboard.railway.com/graphql/v2"
 SETUP_NOTE = ("Fixed address setup (one time, owner): Railway -> Account "
-              "Settings -> Tokens -> create token; copy project ID from "
-              "Railway project Settings. In Render MAIN ssh-gateway -> "
+              "Settings -> Tokens -> create account/workspace token "
+              "(project token also works, auto-detected); copy project ID "
+              "from Railway project Settings. In Render MAIN ssh-gateway -> "
               "Environment set RAILWAY_API_TOKEN and RAILWAY_PROJECT_ID "
               "(never chat, never on child). Then tap Refresh status; "
               "every VPS gets its own fixed Railway address automatically.")
@@ -29,7 +31,11 @@ def config(env=None):
     branch = str(e.get("RAILWAY_RELAY_BRANCH", "")).strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", branch or "") or ".." in branch:
         branch = "main"
+    ttype = str(e.get("RAILWAY_TOKEN_TYPE", "")).strip().lower()
+    if ttype not in ("account", "workspace", "project"):
+        ttype = ""
     return {"token": str(e.get("RAILWAY_API_TOKEN", "")).strip(),
+            "token_type": ttype,
             "project_id": str(e.get("RAILWAY_PROJECT_ID", "")).strip(),
             "environment_id": str(e.get("RAILWAY_ENVIRONMENT_ID", "")).strip(),
             "repo": repo, "branch": branch}
@@ -45,7 +51,8 @@ def sanitize(text, token=""):
     return " ".join(C.mask_secret_text(s).split())[:300] or "Railway API error"
 
 class RailwayError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message); self.status = status
 
 def _transport(method, url, headers, body, timeout):
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
@@ -62,28 +69,79 @@ class RailwayClient:
         self.cfg = cfg or config()
         self.transport = transport or _transport
         self.timeout = timeout
+    def _headers(self, mode):
+        h = {"Content-Type": "application/json", "Accept": "application/json"}
+        if mode == "project":
+            h["Project-Access-Token"] = self.cfg["token"]
+        else:
+            h["Authorization"] = f"Bearer {self.cfg['token']}"
+        return h
+    def _modes(self):
+        t = self.cfg.get("token_type") or ""
+        if t == "project":
+            return ["project"]
+        if t in ("account", "workspace"):
+            return ["bearer"]
+        # Auto: remembered mode first, else Bearer then project-token fallback.
+        first = getattr(self, "_auth_mode", None) or "bearer"
+        return [first, "project" if first == "bearer" else "bearer"]
+    @staticmethod
+    def _error_text(status, raw, doc):
+        msgs = []
+        for x in (doc.get("errors") or []):
+            if isinstance(x, dict):
+                m = str(x.get("message") or "").strip()
+                ext = x.get("extensions") or {}
+                code = str(ext.get("code") or "").strip() if isinstance(ext, dict) else ""
+                if m:
+                    msgs.append(m + (f" [{code}]" if code and code not in m else ""))
+            elif x:
+                msgs.append(str(x))
+        if not msgs and isinstance(doc.get("message"), str):
+            msgs.append(doc["message"])
+        if not msgs:
+            body = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+            body = body.strip()
+            if body:
+                msgs.append(body[:500])
+        return "; ".join(msgs)
     def gql(self, query, variables=None):
-        if not configured({**os.environ, "RAILWAY_API_TOKEN": self.cfg["token"],
-                           "RAILWAY_PROJECT_ID": self.cfg["project_id"]}):
+        if not (self.cfg.get("token") and self.cfg.get("project_id")):
             raise RailwayError(SETUP_NOTE)
         body = json.dumps({"query": query, "variables": variables or {}}).encode()
-        headers = {"Authorization": f"Bearer {self.cfg['token']}",
-                   "Content-Type": "application/json", "Accept": "application/json"}
-        try:
-            status, raw = self.transport("POST", API, headers, body, self.timeout)
-        except RailwayError:
-            raise
-        except Exception as e:
-            raise RailwayError("Railway API unreachable; retry on Refresh: " +
-                               sanitize(e, self.cfg["token"])) from e
-        try:
-            doc = json.loads(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or ""))
-        except ValueError:
-            doc = {}
-        if int(status) >= 400 or doc.get("errors"):
-            msgs = "; ".join(str(x.get("message") or "") for x in doc.get("errors") or [] if isinstance(x, dict))
-            raise RailwayError(sanitize(f"Railway API HTTP {status}: {msgs}", self.cfg["token"]))
-        return doc.get("data") or {}
+        modes = self._modes()
+        last = None
+        for i, mode in enumerate(modes):
+            try:
+                status, raw = self.transport("POST", API, self._headers(mode), body, self.timeout)
+            except RailwayError:
+                raise
+            except Exception as e:
+                raise RailwayError("Railway API unreachable; retry on Refresh: " +
+                                   sanitize(e, self.cfg["token"])) from e
+            try:
+                doc = json.loads(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or ""))
+                if not isinstance(doc, dict):
+                    doc = {"message": str(doc)}
+            except ValueError:
+                doc = {}
+            if int(status) < 400 and not doc.get("errors"):
+                self._auth_mode = mode
+                return doc.get("data") or {}
+            detail = self._error_text(status, raw, doc)
+            hint = ""
+            if int(status) in (401, 403):
+                hint = (" (token rejected: use account/workspace token, or "
+                        "project token for this project/environment; check "
+                        "RAILWAY_PROJECT_ID matches the token's project)")
+            last = RailwayError(sanitize(
+                f"Railway API HTTP {status}: {detail or 'no error detail returned'}{hint}",
+                self.cfg["token"]), status=int(status))
+            # Only auth failures justify trying the other token header;
+            # retrying a mutation on other errors could double-create.
+            if int(status) not in (401, 403) or i == len(modes) - 1:
+                raise last
+        raise last
     def _project(self):
         q = """query($id:String!){project(id:$id){id name
           environments{edges{node{id name}}}

@@ -1527,6 +1527,49 @@ def main() -> int:
           code==201 and "Refresh" in obj["order"]["relay_note"]
           and "rw_secret_token" not in json.dumps(obj), f"{code} {obj}")
     os.environ.pop("RAILWAY_API_TOKEN",None); os.environ.pop("RAILWAY_PROJECT_ID",None)
+    # Project-token fallback: Bearer 403 with body, then Project-Access-Token OK
+    class _ProjTok:
+        def __init__(self): self.seen=[]
+        def __call__(self, method, url, headers, body, timeout):
+            self.seen.append(dict(headers))
+            if "Project-Access-Token" not in headers:
+                return 403, json.dumps({"errors":[{"message":"Not Authorized","extensions":{"code":"FORBIDDEN"}}]}).encode()
+            return 200, json.dumps({"data":{"project":{"id":"proj1"}}}).encode()
+    pt=_ProjTok()
+    os.environ["RAILWAY_API_TOKEN"]="rw_secret_token"; os.environ["RAILWAY_PROJECT_ID"]="proj1"
+    data=RW.RailwayClient(transport=pt).gql("query{project{id}}")
+    check("railway: project token fallback header + remembered",
+          data["project"]["id"]=="proj1" and "Authorization" in pt.seen[0]
+          and pt.seen[1].get("Project-Access-Token")=="rw_secret_token")
+    def _always403(method,url,headers,body,timeout):
+        return 403, b'{"errors":[{"message":"bad token scope xyz"}]}'
+    try:
+        RW.RailwayClient(transport=_always403).gql("query{project{id}}")
+        err403=""
+    except RW.RailwayError as e:
+        err403=str(e)
+    check("railway: 403 surfaces GraphQL message + hint, token hidden",
+          "bad token scope xyz" in err403
+          and "RAILWAY_PROJECT_ID" in err403 and "rw_secret_token" not in err403, err403)
+    os.environ["RAILWAY_TOKEN_TYPE"]="project"
+    pt2=_ProjTok(); RW.RailwayClient(transport=pt2).gql("query{project{id}}")
+    check("railway: RAILWAY_TOKEN_TYPE=project skips Bearer",
+          len(pt2.seen)==1 and "Project-Access-Token" in pt2.seen[0])
+    os.environ.pop("RAILWAY_TOKEN_TYPE",None)
+    # Deleted Render service order -> deleted clean, no error spam
+    class _Gone:
+        def __call__(self, method, url, headers, body, timeout):
+            if "/v1/services/" in url and method=="GET":
+                return 404, json.dumps({"message":"not found: service: srv-gone"}).encode()
+            return fake(method,url,headers,body,timeout)
+    gone_panel=P.Panel(render_client=R.RenderClient(transport=_Gone()), child_transport=fake)
+    gone_panel.register({"username":"buyer11","password":"buyerpass99"})
+    code,obj=gone_panel.buy_vps("buyer11",{"plan":"starter","disk_gb":5,"password":"Str0ng!Passw0rd"})
+    # buy provisioned via fake create; now refresh hits 404 on get_service
+    code,obj=gone_panel.refresh_vps_order("buyer11",obj["order"]["id"])
+    check("vps: deleted Render service order marked deleted clean",
+          obj["order"]["status"]=="deleted" and not obj["order"]["error"], f"{obj}")
+    os.environ.pop("RAILWAY_API_TOKEN",None); os.environ.pop("RAILWAY_PROJECT_ID",None)
     check("railway: unconfigured setup note names env vars",
           RW.configured() is False and "RAILWAY_PROJECT_ID" in RW.SETUP_NOTE)
     check("vps: other customer cannot refresh order",

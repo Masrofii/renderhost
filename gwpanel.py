@@ -1644,6 +1644,18 @@ class Panel:
                                                "canceled", "deactivated"):
                         order["error"] = f"Render deploy {dep.get('status')}"
             except R.RenderError as exc:
+                if getattr(exc, "status", None) == 404 or \
+                        "HTTP 404" in str(exc):
+                    # Service deleted outside panel (e.g. fresh reset):
+                    # mark order deleted cleanly, stop error spam/retries.
+                    order["status"] = "deleted"
+                    order["error"] = None
+                    order["relay_error"] = None
+                    order["termius"] = None
+                    self.logger(f"VPS order marked deleted (Render service "
+                                f"gone) order={order.get('id')} "
+                                f"service={service_id}")
+                    return
                 order["error"] = R.sanitize_error(
                     str(exc), R.render_config()["api_key"])
         self._ensure_railway_relay_locked(order)

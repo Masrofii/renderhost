@@ -334,15 +334,15 @@ class GatewayRuntime:
     def __init__(self):
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
-        self.procs: dict[str, subprocess.Popen | None] = {"sshd": None, "cloudflared": None, "tailscale": None, "pinggy": None, "frp": None, "playit": None, "railway": None}
+        self.procs: dict[str, subprocess.Popen | None] = {"sshd": None, "cloudflared": None, "tailscale": None, "pinggy": None, "frp": None, "playit": None}
         self.pinggy_failures = 0
         self._pinggy_exit_pid = None
         self.frp_failures = 0
         self._frp_exit_pid = None
         self.playit_failures = 0
         self._playit_exit_pid = None
-        self.railway_failures = 0
-        self._railway_exit_pid = None
+        self.tailscale_failures = 0
+        self._tailscale_exit_pid = None
         self.log_handles: dict[str, object] = {}
         self.pending_repairs: dict[str, str] = {}
         self.next_retry: dict[str, float] = {}
@@ -929,6 +929,7 @@ class GatewayRuntime:
                 elif label == "funnel":
                     comp["error"] = None
             if comp.get("funnel"):
+                self.tailscale_failures = 0
                 self.log("tailscale funnel configured: public TCP "
                          f"{C.tailscale_funnel_port()} -> 127.0.0.1:22 "
                          "(ingress is TLS/SNI-routed; plain SSH not verified)")
@@ -1032,6 +1033,22 @@ class GatewayRuntime:
                 initial = not comp.get("attempted")
                 if not initial and not reason:
                     reason = "component down"
+                if name == "tailscale" and proc is not None \
+                        and self._tailscale_exit_pid != proc.pid:
+                    # tailscaled exited (bad/consumed auth key, state
+                    # clash): exponential backoff 10s..300s like the
+                    # other relays. Without this the supervisor
+                    # respawned it every tick (33k+ restarts overnight
+                    # 2026-12-22/23, load > allocated 0.5 CPU).
+                    self._tailscale_exit_pid = proc.pid
+                    comp["alive"] = False
+                    comp["pid"] = None
+                    self.tailscale_failures += 1
+                    delay = min(300, 10 * (2 ** min(self.tailscale_failures - 1, 5)))
+                    self.next_retry[name] = time.time() + delay
+                    self.log(f"tailscale exited rc={proc.returncode}; "
+                             f"restart in {delay}s (failure #{self.tailscale_failures})")
+                    continue
                 if name == "frp" and proc is not None \
                         and self._frp_exit_pid != proc.pid:
                     self._frp_exit_pid = proc.pid

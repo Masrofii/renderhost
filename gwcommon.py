@@ -772,7 +772,22 @@ def mask_secret_text(text, limit: int | None = None) -> str:
     s = _AUTH_SCHEME_RE.sub(lambda m: m.group(1) + " ***", s)
     s = _SECRET_ASSIGN_RE.sub(lambda m: m.group(1) + "***", s)
     s = _SECRET_FLAG_RE.sub(lambda m: m.group(1) + "***", s)
-    s = _SECRET_WORD_RE.sub(lambda m: m.group(1) + m.group(2) + "***", s)
+    def _word(m: re.Match) -> str:
+        sep, val = m.group(2), m.group(3)
+        # "token: x" / "token=x" / quoted values are assignments: mask.
+        # Bare "token <word>" in prose ("bad token scope", "token
+        # rejected") must stay readable, so only mask values that look
+        # like secrets (digit/symbol/mixed-case), not plain English.
+        if ":" in sep or "=" in sep or val[:1] in "\"'":
+            return m.group(1) + sep + "***"
+        core = val.strip(".,;:!?()[]{}")
+        secretish = len(core) >= 6 and (
+            any(c.isdigit() for c in core)
+            or any(c in core for c in "_-.")
+            or (any(c.islower() for c in core) and any(c.isupper() for c in core)))
+        return m.group(1) + sep + ("***" if secretish else val)
+
+    s = _SECRET_WORD_RE.sub(_word, s)
     s = _KNOWN_TOKEN_RE.sub("***", s)
     s = _JWT_RE.sub("***", s)
     s = _LONG_HEX_RE.sub("***", s)
